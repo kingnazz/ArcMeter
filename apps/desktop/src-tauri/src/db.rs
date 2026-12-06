@@ -2094,9 +2094,10 @@ mod tests {
         assert!(summary.0 > 0);
         assert!(summary.1 > 0);
         assert!(summary.2 > 0);
-        assert_eq!(summary.3, 1);
+        // Synced databases also hold the account's other devices.
+        assert!(summary.3 >= 1);
         assert!(summary.4 >= 4);
         assert!(summary.5 >= 20);
-        assert_eq!(summary.6, 7);
+        assert_eq!(summary.6, 8, "expected the latest schema (0008 collector checkpoints)");
     }
 }
