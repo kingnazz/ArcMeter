@@ -2098,6 +2098,9 @@ mod tests {
         assert!(summary.3 >= 1);
         assert!(summary.4 >= 4);
         assert!(summary.5 >= 20);
-        assert_eq!(summary.6, 8, "expected the latest schema (0008 collector checkpoints)");
+        assert_eq!(
+            summary.6, 8,
+            "expected the latest schema (0008 collector checkpoints)"
+        );
     }
 }
