@@ -92,6 +92,7 @@ pub fn set_dashboard_visibility(visible: bool, app: tauri::AppHandle) {
 pub fn collector_diagnostics(state: State<'_, AppState>) -> crate::runtime::RuntimeDiagnostics {
     let mut diagnostics = crate::lock(&state.diagnostics).clone();
     diagnostics.ui = crate::lock(&state.ui).clone();
+    diagnostics.lifecycle = crate::lock(&state.lifecycle).snapshot();
     diagnostics.discovery = crate::lock(&state.discovery).snapshot();
     diagnostics
 }

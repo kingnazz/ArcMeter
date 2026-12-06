@@ -10,6 +10,7 @@ mod commands;
 mod db;
 mod device;
 mod domain;
+mod lifecycle;
 mod local_models;
 mod pricing;
 mod quota;
@@ -60,6 +61,10 @@ pub struct AppState {
     window_generation: Arc<AtomicU64>,
     /// True while the dashboard webview is released to save memory.
     webview_released: Arc<AtomicBool>,
+    /// The window generation at which a release destroy was requested, until the
+    /// main window's `Destroyed` event arrives.
+    released_generation: Arc<std::sync::Mutex<Option<u64>>>,
+    lifecycle: Arc<std::sync::Mutex<lifecycle::LifecycleJournal>>,
 }
 
 #[cfg(not(test))]
@@ -113,7 +118,17 @@ pub fn run() {
                 tray_refreshed: Arc::default(),
                 window_generation: Arc::default(),
                 webview_released: Arc::default(),
+                released_generation: Arc::default(),
+                lifecycle: Arc::new(std::sync::Mutex::new(
+                    lifecycle::LifecycleJournal::from_env(),
+                )),
             });
+            journal(
+                app.handle(),
+                "started",
+                serde_json::json!({ "releaseAfterSecs": lifecycle::release_after().as_secs() }),
+                |_| {},
+            );
 
             build_tray(app)?;
 
@@ -189,19 +204,64 @@ pub fn run() {
             if window.label() != "main" {
                 return;
             }
+            let app = window.app_handle();
             match event {
                 WindowEvent::CloseRequested { api, .. } => {
                     let close_to_tray = window
                         .try_state::<AppState>()
                         .and_then(|state| state.database.setting("close_to_tray").ok().flatten())
                         .is_none_or(|value| value == "true");
+                    let visible_before = window.is_visible().ok();
                     if close_to_tray {
                         api.prevent_close();
-                        let _ = window.hide();
-                        dashboard_hidden(window.app_handle());
+                        let hide_error = window.hide().err().map(|error| error.to_string());
+                        journal(
+                            app,
+                            "close_requested",
+                            serde_json::json!({
+                                "closeToTray": true,
+                                "nativeVisibleBefore": visible_before,
+                                "hideError": hide_error,
+                                "nativeVisibleAfter": window.is_visible().ok(),
+                            }),
+                            |counters| {
+                                counters.close_requests += 1;
+                                counters.closes_to_tray += 1;
+                            },
+                        );
+                        dashboard_hidden(app);
+                    } else {
+                        journal(
+                            app,
+                            "close_requested",
+                            serde_json::json!({
+                                "closeToTray": false,
+                                "nativeVisibleBefore": visible_before,
+                            }),
+                            |counters| counters.close_requests += 1,
+                        );
                     }
                 }
-                WindowEvent::Focused(true) => set_window_visible(window.app_handle(), true),
+                WindowEvent::Focused(focused) => {
+                    if *focused {
+                        set_window_visible(app, true);
+                    }
+                    journal(
+                        app,
+                        "focus",
+                        serde_json::json!({
+                            "focused": focused,
+                            "nativeVisible": window.is_visible().ok(),
+                        }),
+                        |counters| {
+                            if *focused {
+                                counters.focus_gained += 1;
+                            } else {
+                                counters.focus_lost += 1;
+                            }
+                        },
+                    );
+                }
                 _ => {}
             }
         })
@@ -246,16 +306,51 @@ pub fn run() {
         }
         // The dashboard webview may have been released while ArcMeter lives in the
         // tray; that must not quit the app. Explicit quits carry an exit code.
-        RunEvent::ExitRequested {
-            code: None, api, ..
-        } if handle
-            .try_state::<AppState>()
-            .is_some_and(|state| state.webview_released.load(Ordering::SeqCst)) =>
-        {
-            api.prevent_exit();
+        RunEvent::ExitRequested { code, api, .. } => {
+            let released = handle
+                .try_state::<AppState>()
+                .is_some_and(|state| state.webview_released.load(Ordering::SeqCst));
+            let prevent = code.is_none() && released;
+            if prevent {
+                api.prevent_exit();
+            }
+            journal(
+                handle,
+                "exit_requested",
+                serde_json::json!({
+                    "code": code,
+                    "webviewReleased": released,
+                    "prevented": prevent,
+                    "webviewWindows": handle.webview_windows().len(),
+                }),
+                |counters| {
+                    if prevent {
+                        counters.exits_prevented += 1;
+                    } else {
+                        counters.exits_allowed += 1;
+                    }
+                },
+            );
         }
+        RunEvent::Exit => journal(handle, "exit", serde_json::json!({}), |_| {}),
+        RunEvent::WindowEvent {
+            ref label,
+            event: WindowEvent::Destroyed,
+            ..
+        } if label == "main" => main_window_destroyed(handle),
         #[cfg(target_os = "macos")]
-        RunEvent::Reopen { .. } => show_main_window(handle),
+        RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } => {
+            journal(
+                handle,
+                "reopen",
+                serde_json::json!({ "hasVisibleWindows": has_visible_windows }),
+                |counters| counters.reopen_events += 1,
+            );
+            show_main_window(handle, ShowSource::DockReopen);
+        }
         _ => {}
     });
 }
@@ -329,6 +424,23 @@ pub(crate) fn set_document_visible(app: &tauri::AppHandle, visible: bool) {
     }
 }
 
+/// Appends a window lifecycle event to the journal (and its log file, if enabled).
+#[cfg(not(test))]
+fn journal(
+    app: &tauri::AppHandle,
+    event: &'static str,
+    detail: serde_json::Value,
+    count: impl FnOnce(&mut lifecycle::LifecycleCounters),
+) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let generation = state.window_generation.load(Ordering::SeqCst);
+    let mut journal = lock(&state.lifecycle);
+    count(&mut journal.counters);
+    journal.record(event, generation, detail);
+}
+
 /// The dashboard was hidden to the tray. Its WebKit processes are released after a
 /// grace period so a background ArcMeter does not keep a rendered dashboard alive.
 #[cfg(not(test))]
@@ -338,27 +450,92 @@ fn dashboard_hidden(app: &tauri::AppHandle) {
         return;
     };
     let generation = state.window_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let delay = lifecycle::release_after();
+    journal(
+        app,
+        "release_scheduled",
+        serde_json::json!({ "afterSecs": delay.as_secs(), "scheduledGeneration": generation }),
+        |counters| counters.releases_scheduled += 1,
+    );
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(runtime::HIDDEN_WEBVIEW_RELEASE_AFTER).await;
+        tokio::time::sleep(delay).await;
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };
-        if state.window_generation.load(Ordering::SeqCst) != generation || lock(&state.ui).visible()
-        {
+        let window = app.get_webview_window("main");
+        let check = lifecycle::ReleaseCheck {
+            scheduled_generation: generation,
+            current_generation: state.window_generation.load(Ordering::SeqCst),
+            ui_visible: lock(&state.ui).visible(),
+            native_visible: window.as_ref().and_then(|window| window.is_visible().ok()),
+            window_present: window.is_some(),
+        };
+        let decision = lifecycle::release_decision(check);
+        let detail = serde_json::json!({
+            "scheduledGeneration": check.scheduled_generation,
+            "currentGeneration": check.current_generation,
+            "uiVisible": check.ui_visible,
+            "nativeVisible": check.native_visible,
+            "windowPresent": check.window_present,
+            "decision": decision,
+        });
+        let (Some(window), lifecycle::ReleaseDecision::Release) = (window, decision) else {
+            journal(&app, "release_cancelled", detail, |counters| {
+                counters.releases_cancelled += 1;
+            });
             return;
-        }
-        if let Some(window) = app.get_webview_window("main")
-            && !window.is_visible().unwrap_or(true)
-        {
-            state.webview_released.store(true, Ordering::SeqCst);
-            if window.destroy().is_ok() {
+        };
+        state.webview_released.store(true, Ordering::SeqCst);
+        *lock(&state.released_generation) = Some(generation);
+        match window.destroy() {
+            Ok(()) => {
                 lock(&state.diagnostics).webview_releases += 1;
-            } else {
+                journal(&app, "release_requested", detail, |counters| {
+                    counters.releases_requested += 1;
+                });
+            }
+            Err(error) => {
                 state.webview_released.store(false, Ordering::SeqCst);
+                *lock(&state.released_generation) = None;
+                let mut detail = detail;
+                detail["error"] = serde_json::Value::String(error.to_string());
+                journal(&app, "release_failed", detail, |counters| {
+                    counters.release_errors += 1;
+                });
             }
         }
     });
+}
+
+/// The main window is gone. When this was a release and the dashboard was asked for
+/// again while the destroy was in flight, build it again so the request is honoured.
+#[cfg(not(test))]
+fn main_window_destroyed(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let released = lock(&state.released_generation).take();
+    let generation = state.window_generation.load(Ordering::SeqCst);
+    let reopen = lifecycle::reopen_after_destroy(released, generation);
+    journal(
+        app,
+        "webview_destroyed",
+        serde_json::json!({
+            "releasedGeneration": released,
+            "byRelease": released.is_some(),
+            "webviewWindows": app.webview_windows().len(),
+            "webviewReleased": state.webview_released.load(Ordering::SeqCst),
+            "reopenRequestedDuringRelease": reopen,
+        }),
+        |counters| counters.webviews_destroyed += 1,
+    );
+    if reopen {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            show_main_window(&app, ShowSource::ReleaseRace);
+        });
+    }
 }
 
 #[cfg(not(test))]
@@ -634,11 +811,11 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     )?;
 
     TrayIconBuilder::new()
-        .tooltip("ArcMeter")
+        .tooltip(&app.package_info().name)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "open" => show_main_window(app),
+            "open" => show_main_window(app, ShowSource::TrayMenu),
             "sync" => {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
@@ -653,7 +830,15 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
                     }
                 });
             }
-            "quit" => app.exit(0),
+            "quit" => {
+                journal(
+                    app,
+                    "quit_requested",
+                    serde_json::json!({ "source": "tray" }),
+                    |_| {},
+                );
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -663,7 +848,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
                 ..
             } = event
             {
-                show_main_window(tray.app_handle());
+                show_main_window(tray.app_handle(), ShowSource::TrayClick);
             }
         })
         .build(app)?;
@@ -755,12 +940,34 @@ fn compact_tokens(tokens: i64) -> String {
 }
 
 #[cfg(not(test))]
-pub(crate) fn show_main_window(app: &tauri::AppHandle) {
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ShowSource {
+    TrayClick,
+    TrayMenu,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    DockReopen,
+    ReleaseRace,
+}
+
+#[cfg(not(test))]
+pub(crate) fn show_main_window(app: &tauri::AppHandle, source: ShowSource) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+        let errors: Vec<String> = [window.show(), window.unminimize(), window.set_focus()]
+            .into_iter()
+            .filter_map(|result| result.err().map(|error| error.to_string()))
+            .collect();
         set_window_visible(app, true);
+        journal(
+            app,
+            "show_existing",
+            serde_json::json!({
+                "source": source,
+                "errors": errors,
+                "nativeVisible": window.is_visible().ok(),
+            }),
+            |counters| counters.shows_existing += 1,
+        );
         return;
     }
     // The webview was released while hidden; build a fresh one from the config.
@@ -774,15 +981,34 @@ pub(crate) fn show_main_window(app: &tauri::AppHandle) {
     else {
         return;
     };
-    if let Ok(builder) = tauri::WebviewWindowBuilder::from_config(app, &config)
-        && let Ok(window) = builder.build()
+    match tauri::WebviewWindowBuilder::from_config(app, &config).and_then(|builder| builder.build())
     {
-        if let Some(state) = app.try_state::<AppState>() {
-            state.window_generation.fetch_add(1, Ordering::SeqCst);
-            state.webview_released.store(false, Ordering::SeqCst);
-            lock(&state.ui).webview_created();
+        Ok(window) => {
+            if let Some(state) = app.try_state::<AppState>() {
+                state.window_generation.fetch_add(1, Ordering::SeqCst);
+                state.webview_released.store(false, Ordering::SeqCst);
+                lock(&state.ui).webview_created();
+            }
+            let errors: Vec<String> = [window.show(), window.set_focus()]
+                .into_iter()
+                .filter_map(|result| result.err().map(|error| error.to_string()))
+                .collect();
+            journal(
+                app,
+                "webview_recreated",
+                serde_json::json!({
+                    "source": source,
+                    "errors": errors,
+                    "nativeVisible": window.is_visible().ok(),
+                }),
+                |counters| counters.webviews_recreated += 1,
+            );
         }
-        let _ = window.show();
-        let _ = window.set_focus();
+        Err(error) => journal(
+            app,
+            "webview_recreate_failed",
+            serde_json::json!({ "source": source, "error": error.to_string() }),
+            |counters| counters.recreate_errors += 1,
+        ),
     }
 }

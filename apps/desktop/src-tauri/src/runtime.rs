@@ -17,8 +17,6 @@ pub const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(60);
 pub const DEBOUNCE_QUIET: Duration = Duration::from_secs(2);
 /// ...but never delay a pass longer than this during continuous writes.
 pub const DEBOUNCE_MAX_DELAY: Duration = Duration::from_secs(10);
-/// How long a hidden dashboard keeps its webview before it is released.
-pub const HIDDEN_WEBVIEW_RELEASE_AFTER: Duration = Duration::from_secs(5 * 60);
 
 // ---------------------------------------------------------------------------
 // Debouncing of filesystem events
@@ -405,6 +403,7 @@ pub struct RuntimeDiagnostics {
     pub tray_refreshes_skipped: u64,
     pub ui: VisibilityGate,
     pub webview_releases: u64,
+    pub lifecycle: crate::lifecycle::LifecycleSnapshot,
     pub discovery: BTreeMap<String, DiscoveryState>,
     pub discovery_probes: u64,
     pub omlx_history_reads: u64,
