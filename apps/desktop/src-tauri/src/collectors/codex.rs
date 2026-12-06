@@ -1,11 +1,16 @@
 use super::{diagnostic, parse_timestamp, value_i64, value_string};
 use crate::domain::{CollectorOutput, TokenCounts, UsageEvent, fallback_event_fingerprint};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
+#[cfg(test)]
 use std::fs::File;
+#[cfg(test)]
 use std::io::{BufRead, BufReader};
+#[cfg(test)]
 use std::path::Path;
 
+#[cfg(test)]
 pub fn parse_file(path: &Path, device_id: &str) -> CollectorOutput {
     match File::open(path) {
         Ok(file) => parse_reader(BufReader::new(file), device_id),
@@ -21,22 +26,68 @@ pub fn parse_file(path: &Path, device_id: &str) -> CollectorOutput {
     }
 }
 
+#[cfg(test)]
 pub fn parse_reader<R: BufRead>(reader: R, device_id: &str) -> CollectorOutput {
-    let mut output = CollectorOutput::default();
-    let mut session_id: Option<String> = None;
-    let mut project_name: Option<String> = None;
-    let mut model: Option<String> = None;
-    let mut turn_id: Option<String> = None;
-    let mut ids = HashSet::new();
-
+    let mut parser = CodexParser::new(device_id, CodexState::default());
     for (index, line_result) in reader.lines().enumerate() {
-        let record_number = index + 1;
+        parser.feed(line_result.as_deref().map_err(|_| ()), index + 1);
+    }
+    parser.finish()
+}
+
+/// Parser context that a resumed (byte-offset) parse needs to interpret records that
+/// follow earlier ones in the same rollout file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexState {
+    pub session_id: Option<String>,
+    pub project_name: Option<String>,
+    pub model: Option<String>,
+    pub turn_id: Option<String>,
+}
+
+pub struct CodexParser {
+    device_id: String,
+    state: CodexState,
+    ids: HashSet<String>,
+    output: CollectorOutput,
+}
+
+impl CodexParser {
+    pub fn new(device_id: &str, state: CodexState) -> Self {
+        Self {
+            device_id: device_id.to_owned(),
+            state,
+            ids: HashSet::new(),
+            output: CollectorOutput::default(),
+        }
+    }
+
+    pub fn state(&self) -> &CodexState {
+        &self.state
+    }
+
+    pub fn finish(self) -> CollectorOutput {
+        self.output
+    }
+
+    /// Feeds one record. `record_number` is the 1-based line number in the file.
+    pub fn feed(&mut self, line_result: Result<&str, ()>, record_number: usize) {
+        let output = &mut self.output;
+        let device_id = self.device_id.as_str();
+        let CodexState {
+            session_id,
+            project_name,
+            model,
+            turn_id,
+        } = &mut self.state;
+        let ids = &mut self.ids;
         output.records_seen += 1;
         let line = match line_result {
             Ok(line) if !line.trim().is_empty() => line,
             Ok(_) => {
                 output.records_ignored += 1;
-                continue;
+                return;
             }
             Err(_) => {
                 output.diagnostics.push(diagnostic(
@@ -45,10 +96,10 @@ pub fn parse_reader<R: BufRead>(reader: R, device_id: &str) -> CollectorOutput {
                     "A Codex record could not be read",
                     Some(record_number),
                 ));
-                continue;
+                return;
             }
         };
-        let record: Value = match serde_json::from_str(&line) {
+        let record: Value = match serde_json::from_str(line) {
             Ok(record) => record,
             Err(_) => {
                 output.diagnostics.push(diagnostic(
@@ -57,39 +108,38 @@ pub fn parse_reader<R: BufRead>(reader: R, device_id: &str) -> CollectorOutput {
                     "Ignored a malformed Codex record",
                     Some(record_number),
                 ));
-                continue;
+                return;
             }
         };
-
         match record.get("type").and_then(Value::as_str) {
             Some("session_meta") => {
                 let payload = record.get("payload").unwrap_or(&Value::Null);
-                session_id = value_string(payload.get("session_id"))
+                *session_id = value_string(payload.get("session_id"))
                     .or_else(|| value_string(payload.get("id")));
-                project_name = value_string(payload.get("cwd"));
+                *project_name = value_string(payload.get("cwd"));
             }
             Some("turn_context") => {
                 let payload = record.get("payload").unwrap_or(&Value::Null);
-                turn_id = value_string(payload.get("turn_id"));
-                model = value_string(payload.get("model")).or(model);
-                project_name = value_string(payload.get("cwd")).or(project_name);
+                *turn_id = value_string(payload.get("turn_id"));
+                *model = value_string(payload.get("model")).or(model.take());
+                *project_name = value_string(payload.get("cwd")).or(project_name.take());
             }
             Some("event_msg") => {
                 let payload = record.get("payload").unwrap_or(&Value::Null);
                 if payload.get("type").and_then(Value::as_str) == Some("task_started") {
-                    turn_id = value_string(payload.get("turn_id")).or(turn_id);
+                    *turn_id = value_string(payload.get("turn_id")).or(turn_id.take());
                 }
                 if payload.get("type").and_then(Value::as_str) != Some("token_count") {
                     output.records_ignored += 1;
-                    continue;
+                    return;
                 }
                 let Some(info) = payload.get("info") else {
                     output.records_ignored += 1;
-                    continue;
+                    return;
                 };
                 let Some(usage) = info.get("last_token_usage") else {
                     output.records_ignored += 1;
-                    continue;
+                    return;
                 };
                 let Some(occurred_at) = parse_timestamp(record.get("timestamp")) else {
                     output.diagnostics.push(diagnostic(
@@ -98,7 +148,7 @@ pub fn parse_reader<R: BufRead>(reader: R, device_id: &str) -> CollectorOutput {
                         "Ignored a Codex token record without a valid timestamp",
                         Some(record_number),
                     ));
-                    continue;
+                    return;
                 };
                 let Some(native_session_id) = session_id.clone() else {
                     output.diagnostics.push(diagnostic(
@@ -107,7 +157,7 @@ pub fn parse_reader<R: BufRead>(reader: R, device_id: &str) -> CollectorOutput {
                         "Ignored a Codex token record without session identity",
                         Some(record_number),
                     ));
-                    continue;
+                    return;
                 };
                 let tokens = TokenCounts {
                     input_tokens: value_i64(usage.get("input_tokens")),
@@ -159,7 +209,6 @@ pub fn parse_reader<R: BufRead>(reader: R, device_id: &str) -> CollectorOutput {
             Some(_) | None => output.records_ignored += 1,
         }
     }
-    output
 }
 
 #[cfg(test)]

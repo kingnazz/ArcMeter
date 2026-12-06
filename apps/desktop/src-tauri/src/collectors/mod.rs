@@ -1,23 +1,38 @@
 pub mod claude;
 pub mod codex;
+pub mod discovery;
 pub mod gemini;
 pub mod grok;
+pub mod ingest;
 
-use crate::db::{CollectorState, Database, DatabaseError};
+#[cfg(test)]
+use crate::db::CollectorState;
+use crate::db::{Database, DatabaseError, FileCheckpoint};
 use crate::domain::{CollectorDiagnostic, CollectorOutput};
 use chrono::{DateTime, Utc};
 use directories::UserDirs;
+use discovery::{DirCache, DiscoveryStats, Layout};
+use ingest::{FileIdentity, Plan, StartReason};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 const DEFAULT_PARSER_VERSION: i64 = 1;
 const CODEX_PARSER_VERSION: i64 = 2;
 const CLAUDE_PARSER_VERSION: i64 = 2;
 const GROK_PARSER_VERSION: i64 = 2;
+
+/// Files whose last observed modification is older than this are "archived" and are not
+/// even stat'ed by the polling fallback's light passes (full reconciliation still
+/// checks them). Filesystem-event passes never consult it.
+pub const HOT_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
+/// Persist parsed files in one transaction once this many events are pending.
+const BATCH_MAX_EVENTS: usize = 5_000;
+const BATCH_MAX_FILES: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,25 +63,173 @@ pub struct ScanReport {
     pub total_inserted: usize,
 }
 
-pub fn scan_all(database: &Database, device_id: &str) -> ScanReport {
-    let specifications = [
+/// What a collection pass looks at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanScope {
+    /// Re-list every directory and stat every source (safety-net reconciliation).
+    Full,
+    /// Polling fallback: re-list only directories whose mtime changed and stat only
+    /// new or recently modified sources.
+    Light,
+    /// Filesystem-event pass: only these paths (anything outside the provider roots
+    /// or layouts is ignored).
+    Paths(Vec<PathBuf>),
+}
+
+impl ScanScope {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Light => "light",
+            Self::Paths(_) => "events",
+        }
+    }
+}
+
+/// Measured work of one pass, exposed through the diagnostics command and the
+/// benchmark harness.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassStats {
+    pub mode: String,
+    pub duration_ms: f64,
+    pub dirs_listed: usize,
+    pub dirs_reused: usize,
+    pub files_discovered: usize,
+    pub files_stated: usize,
+    pub files_skipped_unchanged: usize,
+    pub files_skipped_cold: usize,
+    pub files_parsed: usize,
+    pub files_resumed: usize,
+    pub files_reparsed_from_start: usize,
+    pub bytes_read: u64,
+    pub records_parsed: usize,
+    pub rows_inserted: usize,
+    pub files_persisted: usize,
+    pub write_transactions: usize,
+    pub rows_repriced: usize,
+    pub full_reprice: bool,
+    pub summaries_recomputed: usize,
+    pub errors: usize,
+}
+
+impl PassStats {
+    /// Whether the pass changed anything a dashboard could display.
+    pub fn changed_ledger(&self) -> bool {
+        self.files_persisted > 0 || self.rows_repriced > 0 || self.full_reprice
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ProviderSummary {
+    records: i64,
+    sessions: i64,
+    turns: i64,
+    tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    native_cost_usd_ticks: Option<i64>,
+    last_usage_at: Option<DateTime<Utc>>,
+    unreconciled_legacy_records: i64,
+}
+
+/// Process-wide, per-database collector memory. It only avoids repeated work; every
+/// decision that affects accounting is made against the durable checkpoints.
+#[derive(Default)]
+struct ProviderCache {
+    summary: Option<ProviderSummary>,
+    files_seen: usize,
+    dirs: DirCache,
+}
+
+type CacheKey = (PathBuf, &'static str);
+
+fn cache() -> &'static Mutex<HashMap<CacheKey, ProviderCache>> {
+    static CACHE: OnceLock<Mutex<HashMap<CacheKey, ProviderCache>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn with_cache<T>(
+    database: &Database,
+    provider: &'static str,
+    action: impl FnOnce(&mut ProviderCache) -> T,
+) -> T {
+    let mut guard = cache().lock().unwrap_or_else(|poison| poison.into_inner());
+    action(
+        guard
+            .entry((database.path().to_path_buf(), provider))
+            .or_default(),
+    )
+}
+
+/// Drops cached per-provider totals, e.g. after a sync downloaded rows written by
+/// another device. The next pass recomputes them.
+pub fn invalidate_summaries(database: &Database) {
+    let mut guard = cache().lock().unwrap_or_else(|poison| poison.into_inner());
+    for ((path, _), entry) in guard.iter_mut() {
+        if path == database.path() {
+            entry.summary = None;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_cache_for_tests(database: &Database) {
+    let mut guard = cache().lock().unwrap_or_else(|poison| poison.into_inner());
+    guard.retain(|(path, _), _| path != database.path());
+}
+
+pub fn specifications() -> Vec<CollectorSpec> {
+    vec![
         CollectorSpec::new("codex", "Codex", codex_roots(), &["jsonl"]),
         CollectorSpec::new("claude", "Claude Code CLI", claude_roots(), &["jsonl"]),
         CollectorSpec::new("grok", "Grok Build", grok_roots(), &["jsonl"]),
         CollectorSpec::new("gemini", "Gemini CLI", gemini_roots(), &["jsonl", "json"]),
-    ];
+    ]
+}
 
+/// Every directory that a filesystem watcher should observe.
+pub fn watch_roots() -> Vec<PathBuf> {
+    specifications()
+        .into_iter()
+        .flat_map(|specification| specification.roots)
+        .collect()
+}
+
+/// Full reconciliation pass (kept for callers that want the previous behaviour).
+pub fn scan_all(database: &Database, device_id: &str) -> ScanReport {
+    scan(database, device_id, &ScanScope::Full).0
+}
+
+pub fn scan(database: &Database, device_id: &str, scope: &ScanScope) -> (ScanReport, PassStats) {
+    let started = Instant::now();
+    let mut stats = PassStats {
+        mode: scope.label().into(),
+        ..Default::default()
+    };
     let mut report = ScanReport::default();
-    for specification in specifications {
-        let result = scan_provider(database, device_id, specification);
+    for specification in specifications() {
+        let result = scan_provider_scoped(database, device_id, specification, scope, &mut stats);
         report.total_inserted += result.records_inserted;
         report.sources.push(result);
     }
-    let _ = crate::pricing::reprice_events(database);
-    report
+    // Rows written in this pass were valued inside its transactions. A full
+    // revaluation is only needed when the pricing table itself changed.
+    if matches!(scope, ScanScope::Full) {
+        match crate::pricing::reprice_if_rules_changed(database) {
+            Ok(Some(changed)) => {
+                stats.full_reprice = true;
+                stats.rows_repriced += changed;
+            }
+            Ok(None) => {}
+            Err(_) => stats.errors += 1,
+        }
+    }
+    stats.duration_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    (report, stats)
 }
 
-struct CollectorSpec {
+pub struct CollectorSpec {
     provider: &'static str,
     label: &'static str,
     roots: Vec<PathBuf>,
@@ -87,164 +250,271 @@ impl CollectorSpec {
             extensions,
         }
     }
+
+    fn layout(&self) -> Layout {
+        if self.provider == "grok" {
+            Layout::GrokSessions
+        } else {
+            Layout::Extensions(self.extensions)
+        }
+    }
+
+    fn owns(&self, path: &Path) -> bool {
+        let layout = self.layout();
+        self.roots
+            .iter()
+            .any(|root| layout.accepts_relative(root, path))
+    }
 }
 
+#[cfg(test)]
 fn scan_provider(
     database: &Database,
     device_id: &str,
     specification: CollectorSpec,
 ) -> SourceScanResult {
+    scan_provider_scoped(
+        database,
+        device_id,
+        specification,
+        &ScanScope::Full,
+        &mut PassStats::default(),
+    )
+}
+
+/// One parsed source waiting to be persisted.
+struct ParsedSource {
+    output: CollectorOutput,
+    checkpoint: FileCheckpoint,
+}
+
+fn scan_provider_scoped(
+    database: &Database,
+    device_id: &str,
+    specification: CollectorSpec,
+    scope: &ScanScope,
+    stats: &mut PassStats,
+) -> SourceScanResult {
     let now = Utc::now();
-    let parser_version = parser_version(specification.provider);
-    let files = if specification.provider == "grok" {
-        discover_grok_files(&specification.roots)
-    } else {
-        discover_files(&specification.roots, specification.extensions)
+    let provider = specification.provider;
+    let parser_version = parser_version(provider);
+    let layout = specification.layout();
+    let mut discovery_stats = DiscoveryStats::default();
+    let (files, discovered) = match scope {
+        ScanScope::Full => {
+            let files =
+                discovery::discover(&specification.roots, layout, None, &mut discovery_stats);
+            // A full pass also refreshes the light-pass directory cache.
+            with_cache(database, provider, |cache| {
+                cache.dirs = DirCache::default();
+                cache.files_seen = files.len();
+            });
+            (files, true)
+        }
+        ScanScope::Light => {
+            let mut dirs = with_cache(database, provider, |cache| std::mem::take(&mut cache.dirs));
+            let files = discovery::discover(
+                &specification.roots,
+                layout,
+                Some(&mut dirs),
+                &mut discovery_stats,
+            );
+            with_cache(database, provider, |cache| {
+                cache.dirs = dirs;
+                cache.files_seen = files.len();
+            });
+            (files, true)
+        }
+        ScanScope::Paths(paths) => {
+            let mut seen = HashSet::new();
+            let files = paths
+                .iter()
+                .filter(|path| specification.owns(path))
+                .filter(|path| seen.insert((*path).clone()))
+                .cloned()
+                .collect::<Vec<_>>();
+            (files, false)
+        }
     };
+    stats.dirs_listed += discovery_stats.dirs_listed;
+    stats.dirs_reused += discovery_stats.dirs_reused;
+    if discovered {
+        stats.files_discovered += files.len();
+    }
     let detected = specification.roots.iter().any(|root| root.exists());
     let mut diagnostics = Vec::new();
     let mut inserted = 0;
     let mut records_seen = 0;
     let mut last_usage_at: Option<DateTime<Utc>> = None;
+    let mut files_persisted = 0;
 
-    for path in &files {
-        let Ok(metadata) = fs::metadata(path) else {
-            diagnostics.push(diagnostic(
-                "warning",
-                "metadata_unavailable",
-                "A source file changed during scanning",
-                None,
-            ));
-            continue;
-        };
-        let modified_at_ms = metadata
-            .modified()
-            .ok()
-            .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
-            .map(|value| value.as_millis() as i64)
-            .unwrap_or_default();
-        let file_size = metadata.len() as i64;
-        let source_key = safe_path_key(specification.provider, path);
-        let fingerprint = safe_file_fingerprint(path, file_size, modified_at_ms);
-        let unchanged = database
-            .collector_state(&source_key)
-            .ok()
-            .flatten()
-            .is_some_and(|state| {
-                state.file_size == file_size
-                    && state.modified_at_ms == modified_at_ms
-                    && state.parser_version == parser_version
-            });
-        if unchanged {
-            continue;
-        }
-
-        let mut output = parse_path(specification.provider, path, device_id);
-        records_seen += output.records_seen;
-        diagnostics.extend(output.diagnostics.clone());
-        if let Some(latest) = output.events.iter().map(|event| event.occurred_at).max() {
-            last_usage_at = Some(last_usage_at.map_or(latest, |current| current.max(latest)));
-        }
-        let mut persistence_succeeded = true;
-        if specification.provider == "claude"
-            && let Err(error) = crate::pricing::price_usage_events(database, &mut output.events)
-        {
-            persistence_succeeded = false;
-            diagnostics.push(diagnostic(
-                "error",
-                "claude_pricing_failed",
-                &error.to_string(),
-                None,
-            ));
-        }
-        let write_result = if persistence_succeeded && specification.provider == "codex" {
-            database
-                .upsert_codex_cache_write_events(&output.events)
-                .map(|summary| summary.inserted)
-        } else if persistence_succeeded && specification.provider == "claude" {
-            database
-                .upsert_claude_request_events(&output.events)
-                .map(|summary| summary.inserted)
-        } else if persistence_succeeded {
-            database.insert_usage_events(&output.events)
-        } else {
-            Ok(0)
-        };
-        match write_result {
-            Ok(count) => {
-                inserted += count;
-                if persistence_succeeded
-                    && specification.provider == "grok"
-                    && let Err(error) = database.reconcile_grok_events(&output.events)
-                {
-                    persistence_succeeded = false;
-                    diagnostics.push(diagnostic(
-                        "error",
-                        "grok_reconciliation_failed",
-                        &error.to_string(),
-                        None,
-                    ));
-                }
-                if persistence_succeeded
-                    && specification.provider == "claude"
-                    && let Err(error) = database
-                        .reconcile_claude_events(&output.events, &output.reconciliation_hints)
-                {
-                    persistence_succeeded = false;
-                    diagnostics.push(diagnostic(
-                        "error",
-                        "claude_reconciliation_failed",
-                        &error.to_string(),
-                        None,
-                    ));
-                }
-            }
+    let checkpoints = if files.is_empty() {
+        HashMap::new()
+    } else {
+        match database.load_checkpoints(provider) {
+            Ok(checkpoints) => checkpoints,
             Err(error) => {
-                persistence_succeeded = false;
+                stats.errors += 1;
                 diagnostics.push(diagnostic(
                     "error",
-                    "database_write_failed",
+                    "state_read_failed",
                     &error.to_string(),
                     None,
                 ));
+                HashMap::new()
             }
         }
+    };
+    let cold_before = now.timestamp_millis() - HOT_WINDOW_MS;
+    let mut batch: Vec<ParsedSource> = Vec::new();
+    let mut batch_events = 0;
 
-        let status = if diagnostics.iter().any(|item| item.severity == "error") {
+    for path in &files {
+        let source_key = safe_path_key(provider, path);
+        let checkpoint = checkpoints.get(&source_key);
+        if matches!(scope, ScanScope::Light)
+            && checkpoint.is_some_and(|checkpoint| {
+                checkpoint.parser_version == parser_version
+                    && checkpoint.modified_at_ms < cold_before
+            })
+        {
+            stats.files_skipped_cold += 1;
+            continue;
+        }
+        stats.files_stated += 1;
+        let Ok(metadata) = fs::metadata(path) else {
+            if discovered {
+                diagnostics.push(diagnostic(
+                    "warning",
+                    "metadata_unavailable",
+                    "A source file changed during scanning",
+                    None,
+                ));
+            }
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let identity = FileIdentity::from_metadata(&metadata);
+        let plan = ingest::plan(provider, checkpoint, &identity, parser_version);
+        if plan == Plan::Skip {
+            stats.files_skipped_unchanged += 1;
+            continue;
+        }
+        let read = match ingest::read_source(provider, path, device_id, plan, &identity) {
+            Ok(read) => read,
+            Err(_) => {
+                stats.errors += 1;
+                diagnostics.push(diagnostic(
+                    "error",
+                    "source_unreadable",
+                    "ArcMeter could not read a session file",
+                    None,
+                ));
+                continue;
+            }
+        };
+        stats.files_parsed += 1;
+        stats.bytes_read += read.bytes_read;
+        if read.resumed {
+            stats.files_resumed += 1;
+        } else if !matches!(read.start_reason, Some(StartReason::New)) {
+            stats.files_reparsed_from_start += 1;
+        }
+        let output = read.output;
+        records_seen += output.records_seen;
+        stats.records_parsed += output.records_seen;
+        diagnostics.extend(output.diagnostics.iter().take(20).cloned());
+        let latest = output.events.iter().map(|event| event.occurred_at).max();
+        if let Some(latest) = latest {
+            last_usage_at = Some(last_usage_at.map_or(latest, |current| current.max(latest)));
+        }
+        let previous_usage = if read.resumed {
+            checkpoint.and_then(|checkpoint| checkpoint.last_usage_at)
+        } else {
+            None
+        };
+        let file_status = if output
+            .diagnostics
+            .iter()
+            .any(|item| item.severity == "error")
+        {
             "error"
-        } else if diagnostics.is_empty() {
+        } else if output.diagnostics.is_empty() {
             "healthy"
         } else {
             "warning"
         };
-        let summary = diagnostics
-            .first()
-            .map(|item| item.message.chars().take(240).collect::<String>());
-        let state = CollectorState {
+        let checkpoint = FileCheckpoint {
             source_key,
-            provider: specification.provider.into(),
-            safe_file_fingerprint: fingerprint,
-            file_size,
-            modified_at_ms,
-            last_processed_offset: file_size,
+            provider: provider.into(),
+            safe_file_fingerprint: safe_file_fingerprint(
+                path,
+                identity.size,
+                identity.modified_at_ms,
+            ),
+            file_size: identity.size,
+            modified_at_ms: identity.modified_at_ms,
+            last_processed_offset: read.offset as i64,
             parser_version,
+            state_json: serde_json::to_string(&read.state).unwrap_or_else(|_| "{}".into()),
             last_scan_at: now,
-            last_usage_at: output.events.iter().map(|event| event.occurred_at).max(),
-            status: status.into(),
-            diagnostic: summary,
+            last_usage_at: match (previous_usage, latest) {
+                (Some(previous), Some(latest)) => Some(previous.max(latest)),
+                (previous, latest) => latest.or(previous),
+            },
+            status: file_status.into(),
+            diagnostic: output
+                .diagnostics
+                .first()
+                .map(|item| item.message.chars().take(240).collect::<String>()),
+            file_inode: identity.inode,
+            file_device: identity.device,
+            checkpoint_version: if ingest::is_resumable(provider) {
+                ingest::CHECKPOINT_VERSION
+            } else {
+                0
+            },
         };
-        if persistence_succeeded && let Err(error) = database.save_collector_state(&state) {
-            diagnostics.push(diagnostic(
-                "error",
-                "state_write_failed",
-                &error.to_string(),
-                None,
-            ));
+        batch_events += output.events.len();
+        batch.push(ParsedSource { output, checkpoint });
+        if batch_events >= BATCH_MAX_EVENTS || batch.len() >= BATCH_MAX_FILES {
+            let (count, persisted) =
+                persist_batch(database, provider, &mut batch, &mut diagnostics, stats);
+            inserted += count;
+            files_persisted += persisted;
+            batch_events = 0;
         }
     }
+    if !batch.is_empty() {
+        let (count, persisted) =
+            persist_batch(database, provider, &mut batch, &mut diagnostics, stats);
+        inserted += count;
+        files_persisted += persisted;
+    }
 
-    let summary = provider_summary(database, specification.provider).unwrap_or_default();
-    if specification.provider == "grok" && summary.unreconciled_legacy_records > 0 {
+    let cached = with_cache(database, provider, |cache| {
+        if files_persisted > 0 {
+            cache.summary = None;
+        }
+        if !discovered && cache.files_seen == 0 {
+            cache.files_seen = files.len();
+        }
+        (cache.summary.clone(), cache.files_seen)
+    });
+    let summary = match cached.0 {
+        Some(summary) => summary,
+        None => {
+            stats.summaries_recomputed += 1;
+            let summary = provider_summary(database, provider).unwrap_or_default();
+            with_cache(database, provider, |cache| {
+                cache.summary = Some(summary.clone())
+            });
+            summary
+        }
+    };
+    if provider == "grok" && summary.unreconciled_legacy_records > 0 {
         diagnostics.push(diagnostic(
             "warning",
             "legacy_grok_reconciliation_required",
@@ -252,7 +522,7 @@ fn scan_provider(
             None,
         ));
     }
-    if specification.provider == "claude" && summary.unreconciled_legacy_records > 0 {
+    if provider == "claude" && summary.unreconciled_legacy_records > 0 {
         diagnostics.push(diagnostic(
             "warning",
             "legacy_claude_reconciliation_required",
@@ -268,10 +538,10 @@ fn scan_provider(
         "warning"
     };
     SourceScanResult {
-        provider: specification.provider.into(),
+        provider: provider.into(),
         label: specification.label.into(),
         detected,
-        files_seen: files.len(),
+        files_seen: if discovered { files.len() } else { cached.1 },
         records_seen,
         records_inserted: inserted,
         measured_records: summary.records,
@@ -288,6 +558,112 @@ fn scan_provider(
     }
 }
 
+/// Persists parsed sources in one write transaction, one savepoint per source: a
+/// failing source is rolled back (its checkpoint is not advanced, so it is retried)
+/// without discarding the others. Returns (rows inserted, sources persisted).
+fn persist_batch(
+    database: &Database,
+    provider: &str,
+    batch: &mut Vec<ParsedSource>,
+    diagnostics: &mut Vec<CollectorDiagnostic>,
+    stats: &mut PassStats,
+) -> (usize, usize) {
+    let sources = std::mem::take(batch);
+    let result = (|| -> crate::db::Result<(usize, usize)> {
+        let mut connection = database.connection()?;
+        let mut transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut inserted = 0;
+        let mut persisted = 0;
+        for mut source in sources {
+            let savepoint = transaction.savepoint()?;
+            match persist_source(&savepoint, provider, &mut source) {
+                Ok((count, repriced)) => {
+                    savepoint.commit()?;
+                    inserted += count;
+                    persisted += 1;
+                    stats.rows_repriced += repriced;
+                }
+                Err((code, error)) => {
+                    drop(savepoint);
+                    stats.errors += 1;
+                    diagnostics.push(diagnostic("error", code, &error.to_string(), None));
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok((inserted, persisted))
+    })();
+    stats.write_transactions += 1;
+    match result {
+        Ok((inserted, persisted)) => {
+            stats.rows_inserted += inserted;
+            stats.files_persisted += persisted;
+            (inserted, persisted)
+        }
+        Err(error) => {
+            stats.errors += 1;
+            diagnostics.push(diagnostic(
+                "error",
+                "database_write_failed",
+                &error.to_string(),
+                None,
+            ));
+            (0, 0)
+        }
+    }
+}
+
+type PersistError = (&'static str, DatabaseError);
+
+fn persist_source(
+    connection: &rusqlite::Connection,
+    provider: &str,
+    source: &mut ParsedSource,
+) -> Result<(usize, usize), PersistError> {
+    let events = &mut source.output.events;
+    let inserted = match provider {
+        "claude" => {
+            crate::pricing::price_usage_events_in(connection, events)
+                .map_err(|error| ("claude_pricing_failed", error))?;
+            let summary = crate::db::upsert_claude_request_events_in(connection, events)
+                .map_err(|error| ("database_write_failed", error))?;
+            crate::db::reconcile_claude_events_in(
+                connection,
+                events,
+                &source.output.reconciliation_hints,
+            )
+            .map_err(|error| ("claude_reconciliation_failed", error))?;
+            summary.inserted
+        }
+        "codex" => {
+            crate::db::upsert_codex_cache_write_events_in(connection, events)
+                .map_err(|error| ("database_write_failed", error))?
+                .inserted
+        }
+        "grok" => {
+            let inserted = crate::db::insert_usage_events_in(connection, events)
+                .map_err(|error| ("database_write_failed", error))?;
+            crate::db::reconcile_grok_events_in(connection, events)
+                .map_err(|error| ("grok_reconciliation_failed", error))?;
+            inserted
+        }
+        _ => crate::db::insert_usage_events_in(connection, events)
+            .map_err(|error| ("database_write_failed", error))?,
+    };
+    // Targeted valuation of exactly the rows this source touched (the previous design
+    // revalued the whole ledger after every pass).
+    let ids = events
+        .iter()
+        .map(|event| event.id.clone())
+        .collect::<Vec<_>>();
+    let repriced = crate::pricing::reprice_ids_in(connection, &ids)
+        .map_err(|error| ("database_write_failed", error))?;
+    crate::db::save_checkpoint_in(connection, &source.checkpoint)
+        .map_err(|error| ("state_write_failed", error))?;
+    Ok((inserted, repriced))
+}
+
 fn parser_version(provider: &str) -> i64 {
     match provider {
         "codex" => CODEX_PARSER_VERSION,
@@ -295,29 +671,6 @@ fn parser_version(provider: &str) -> i64 {
         "grok" => GROK_PARSER_VERSION,
         _ => DEFAULT_PARSER_VERSION,
     }
-}
-
-fn parse_path(provider: &str, path: &Path, device_id: &str) -> CollectorOutput {
-    match provider {
-        "codex" => codex::parse_file(path, device_id),
-        "claude" => claude::parse_file(path, device_id),
-        "grok" => grok::parse_file(path, device_id),
-        "gemini" => gemini::parse_file(path, device_id),
-        _ => CollectorOutput::default(),
-    }
-}
-
-#[derive(Default)]
-struct ProviderSummary {
-    records: i64,
-    sessions: i64,
-    turns: i64,
-    tokens: i64,
-    cache_read_tokens: i64,
-    cache_write_tokens: i64,
-    native_cost_usd_ticks: Option<i64>,
-    last_usage_at: Option<DateTime<Utc>>,
-    unreconciled_legacy_records: i64,
 }
 
 fn provider_summary(database: &Database, provider: &str) -> crate::db::Result<ProviderSummary> {
@@ -379,73 +732,24 @@ fn provider_summary(database: &Database, provider: &str) -> crate::db::Result<Pr
     })
 }
 
+#[cfg(test)]
 fn discover_grok_files(session_roots: &[PathBuf]) -> Vec<PathBuf> {
-    let mut paths = BTreeMap::<String, PathBuf>::new();
-    for sessions in session_roots.iter().filter(|path| path.is_dir()) {
-        let Ok(projects) = fs::read_dir(sessions) else {
-            continue;
-        };
-        for project in projects.flatten().filter(|entry| entry.path().is_dir()) {
-            let Ok(session_entries) = fs::read_dir(project.path()) else {
-                continue;
-            };
-            for session in session_entries
-                .flatten()
-                .filter(|entry| entry.path().is_dir())
-            {
-                let updates = session.path().join("updates.jsonl");
-                if updates.is_file() {
-                    paths.insert(updates.to_string_lossy().to_lowercase(), updates);
-                }
-            }
-        }
-    }
-    paths.into_values().collect()
+    discovery::discover(
+        session_roots,
+        Layout::GrokSessions,
+        None,
+        &mut DiscoveryStats::default(),
+    )
 }
 
-fn discover_files(roots: &[PathBuf], extensions: &[&str]) -> Vec<PathBuf> {
-    let mut paths = BTreeMap::<String, PathBuf>::new();
-    let mut visited = HashSet::new();
-    for root in roots {
-        discover_recursive(root, extensions, &mut visited, &mut paths, 0);
-    }
-    paths.into_values().collect()
-}
-
-fn discover_recursive(
-    path: &Path,
-    extensions: &[&str],
-    visited: &mut HashSet<PathBuf>,
-    output: &mut BTreeMap<String, PathBuf>,
-    depth: usize,
-) {
-    if depth > 12 || !path.exists() {
-        return;
-    }
-    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if !visited.insert(canonical) {
-        return;
-    }
-    if path.is_file() {
-        let accepted = path
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| {
-                extensions
-                    .iter()
-                    .any(|candidate| value.eq_ignore_ascii_case(candidate))
-            });
-        if accepted {
-            output.insert(path.to_string_lossy().to_lowercase(), path.to_path_buf());
-        }
-        return;
-    }
-    let Ok(entries) = fs::read_dir(path) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        discover_recursive(&entry.path(), extensions, visited, output, depth + 1);
-    }
+#[cfg(test)]
+fn discover_files(roots: &[PathBuf], extensions: &'static [&'static str]) -> Vec<PathBuf> {
+    discovery::discover(
+        roots,
+        Layout::Extensions(extensions),
+        None,
+        &mut DiscoveryStats::default(),
+    )
 }
 
 fn codex_roots() -> Vec<PathBuf> {
@@ -574,6 +878,9 @@ pub(crate) fn value_string(value: Option<&serde_json::Value>) -> Option<String> 
         .and_then(serde_json::Value::as_str)
         .map(ToOwned::to_owned)
 }
+
+#[cfg(test)]
+mod incremental_tests;
 
 #[cfg(test)]
 mod tests {

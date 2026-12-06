@@ -6,6 +6,7 @@ use crate::domain::{
 use chrono::{DateTime, TimeDelta, Utc};
 use rusqlite::{CachedStatement, Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
@@ -20,6 +21,8 @@ const CLAUDE_REQUEST_TELEMETRY_MIGRATION: &str =
 const PROVIDER_QUOTA_MIGRATION: &str = include_str!("../migrations/0005_provider_quota.sql");
 const GENERIC_QUOTA_PERIODS_MIGRATION: &str =
     include_str!("../migrations/0006_generic_quota_periods.sql");
+const COLLECTOR_CHECKPOINTS_MIGRATION: &str =
+    include_str!("../migrations/0008_collector_checkpoints.sql");
 
 const INSERT_USAGE_EVENT_SQL: &str = "INSERT INTO usage_events(
     id, provider, source, source_type, native_session_id, native_event_id, occurred_at,
@@ -61,6 +64,7 @@ pub struct Subscription {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg(test)]
 pub struct CollectorState {
     pub source_key: String,
     pub provider: String,
@@ -73,6 +77,28 @@ pub struct CollectorState {
     pub last_usage_at: Option<DateTime<Utc>>,
     pub status: String,
     pub diagnostic: Option<String>,
+}
+
+/// Durable, resumable checkpoint for one provider source file. `last_processed_offset`
+/// always points just past the last complete (newline-terminated) record that was
+/// persisted, so a partially written trailing record is re-read on the next pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileCheckpoint {
+    pub source_key: String,
+    pub provider: String,
+    pub safe_file_fingerprint: String,
+    pub file_size: i64,
+    pub modified_at_ms: i64,
+    pub last_processed_offset: i64,
+    pub parser_version: i64,
+    pub state_json: String,
+    pub last_scan_at: DateTime<Utc>,
+    pub last_usage_at: Option<DateTime<Utc>>,
+    pub status: String,
+    pub diagnostic: Option<String>,
+    pub file_inode: Option<i64>,
+    pub file_device: Option<i64>,
+    pub checkpoint_version: i64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -202,6 +228,17 @@ impl Database {
             )?;
             transaction.commit()?;
         }
+        if current < 8 {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute_batch(COLLECTOR_CHECKPOINTS_MIGRATION)?;
+            transaction.pragma_update(None, "user_version", 8)?;
+            transaction.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(8, ?1)",
+                [Utc::now().to_rfc3339()],
+            )?;
+            transaction.commit()?;
+        }
         Ok(())
     }
 
@@ -301,6 +338,7 @@ impl Database {
     /// Inserts Codex events and enriches an existing identical event with a
     /// newly observed aggregate cache-write counter. Other measured counters
     /// remain authoritative in the stored row and are never replaced here.
+    #[cfg(test)]
     pub fn upsert_codex_cache_write_events(
         &self,
         events: &[UsageEvent],
@@ -312,95 +350,16 @@ impl Database {
             validate_codex_cache_write_event(event)?;
         }
 
-        let mut priced_events = events.to_vec();
-        crate::pricing::price_usage_events(self, &mut priced_events)?;
-
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut summary = EventWriteSummary::default();
-        {
-            let mut insert = transaction.prepare_cached(INSERT_USAGE_EVENT_SQL)?;
-            for event in &priced_events {
-                if insert_usage_event(&mut insert, event)? > 0 {
-                    summary.inserted += 1;
-                    continue;
-                }
-
-                let stored = transaction
-                    .query_row(
-                        "SELECT provider, source, source_type, native_session_id, native_event_id,
-                                device_id, measurement_kind, occurred_at, model, project_name,
-                                input_tokens, cached_input_tokens, cache_write_tokens,
-                                cache_write_5m_tokens, cache_write_1h_tokens, output_tokens,
-                                reasoning_tokens, total_tokens, updated_at, superseded_by_event_id
-                         FROM usage_events WHERE id = ?1",
-                        [&event.id],
-                        map_stored_snapshot,
-                    )
-                    .optional()?
-                    .ok_or_else(|| {
-                        DatabaseError::Invalid(format!(
-                            "conflicting Codex event {} disappeared during persistence",
-                            event.id
-                        ))
-                    })?;
-                validate_stored_codex_identity(event, &stored)?;
-
-                // The parser upgrade only enriches the new authoritative field.
-                // In particular, a replay from an older/missing representation
-                // can never regress a known write to zero.
-                if event.tokens.cache_write_tokens <= stored.tokens.cache_write_tokens {
-                    continue;
-                }
-                let updated_at = std::cmp::max(
-                    Utc::now(),
-                    stored
-                        .updated_at
-                        .checked_add_signed(TimeDelta::microseconds(1))
-                        .unwrap_or(stored.updated_at),
-                );
-                let updated = transaction.execute(
-                    "UPDATE usage_events SET
-                       cache_write_tokens = ?8,
-                       estimated_api_value_usd_micros = ?9,
-                       pricing_status = ?10,
-                       updated_at = ?11,
-                       sync_status = 'pending',
-                       last_sync_error = NULL
-                     WHERE id = ?1 AND provider = ?2 AND source = ?3 AND source_type = ?4
-                       AND native_session_id = ?5 AND native_event_id = ?6 AND device_id = ?7
-                       AND measurement_kind = ?12 AND superseded_by_event_id IS NULL
-                       AND cache_write_tokens < ?8",
-                    params![
-                        event.id,
-                        event.provider,
-                        event.source,
-                        event.source_type.as_str(),
-                        event.native_session_id,
-                        event.native_event_id,
-                        event.device_id,
-                        event.tokens.cache_write_tokens,
-                        event.estimated_api_value_usd_micros,
-                        event.pricing_status,
-                        updated_at.to_rfc3339(),
-                        event.measurement_kind.as_str(),
-                    ],
-                )?;
-                if updated != 1 {
-                    return Err(DatabaseError::Invalid(format!(
-                        "Codex event {} failed its constrained cache-write update",
-                        event.id
-                    )));
-                }
-                summary.updated += 1;
-            }
-        }
+        let summary = upsert_codex_cache_write_events_in(&transaction, events)?;
         transaction.commit()?;
         Ok(summary)
     }
 
     /// Inserts new Claude request events and revises an existing v2 request row only
     /// when the incoming cumulative snapshot is strictly more authoritative.
+    #[cfg(test)]
     pub fn upsert_claude_request_events(&self, events: &[UsageEvent]) -> Result<EventWriteSummary> {
         if events.is_empty() {
             return Ok(EventWriteSummary::default());
@@ -408,325 +367,35 @@ impl Database {
         for event in events {
             validate_claude_request_event(event)?;
         }
-
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut summary = EventWriteSummary::default();
-        {
-            let mut insert = transaction.prepare_cached(INSERT_USAGE_EVENT_SQL)?;
-            for event in events {
-                if insert_usage_event(&mut insert, event)? > 0 {
-                    summary.inserted += 1;
-                    continue;
-                }
-
-                let stored = transaction
-                    .query_row(
-                        "SELECT provider, source, source_type, native_session_id, native_event_id,
-                                device_id, measurement_kind, occurred_at, model, project_name,
-                                input_tokens, cached_input_tokens, cache_write_tokens,
-                                cache_write_5m_tokens, cache_write_1h_tokens, output_tokens,
-                                reasoning_tokens, total_tokens, updated_at, superseded_by_event_id
-                         FROM usage_events WHERE id = ?1",
-                        [&event.id],
-                        |row| {
-                            Ok(StoredSnapshot {
-                                provider: row.get(0)?,
-                                source: row.get(1)?,
-                                source_type: row.get(2)?,
-                                native_session_id: row.get(3)?,
-                                native_event_id: row.get(4)?,
-                                device_id: row.get(5)?,
-                                measurement_kind: row.get(6)?,
-                                occurred_at: parse_datetime(row.get(7)?, 7)?,
-                                model: row.get(8)?,
-                                project_name: row.get(9)?,
-                                tokens: TokenCounts {
-                                    input_tokens: row.get(10)?,
-                                    cached_input_tokens: row.get(11)?,
-                                    cache_write_tokens: row.get(12)?,
-                                    cache_write_5m_tokens: row.get(13)?,
-                                    cache_write_1h_tokens: row.get(14)?,
-                                    output_tokens: row.get(15)?,
-                                    reasoning_tokens: row.get(16)?,
-                                    total_tokens: row.get(17)?,
-                                },
-                                updated_at: parse_datetime(row.get(18)?, 18)?,
-                                superseded_by_event_id: row.get(19)?,
-                            })
-                        },
-                    )
-                    .optional()?
-                    .ok_or_else(|| {
-                        DatabaseError::Invalid(format!(
-                            "conflicting Claude event {} disappeared during persistence",
-                            event.id
-                        ))
-                    })?;
-                validate_stored_claude_identity(event, &stored)?;
-                if !is_more_authoritative_snapshot(
-                    &event.tokens,
-                    &event.occurred_at,
-                    event.model.as_deref(),
-                    event.project_name.as_deref(),
-                    &stored.tokens,
-                    &stored.occurred_at,
-                    stored.model.as_deref(),
-                    stored.project_name.as_deref(),
-                ) {
-                    continue;
-                }
-                let updated_at = std::cmp::max(
-                    Utc::now(),
-                    stored
-                        .updated_at
-                        .checked_add_signed(TimeDelta::microseconds(1))
-                        .unwrap_or(stored.updated_at),
-                );
-
-                let updated = transaction.execute(
-                    "UPDATE usage_events SET
-                       occurred_at = ?8,
-                       model = COALESCE(?9, model),
-                       project_name = COALESCE(?10, project_name),
-                       input_tokens = ?11,
-                       cached_input_tokens = ?12,
-                       cache_write_tokens = ?13,
-                       cache_write_5m_tokens = ?14,
-                       cache_write_1h_tokens = ?15,
-                       output_tokens = ?16,
-                       reasoning_tokens = ?17,
-                       total_tokens = ?18,
-                       estimated_api_value_usd_micros = ?19,
-                       native_cost_usd_ticks = COALESCE(?20, native_cost_usd_ticks),
-                       pricing_status = ?21,
-                       updated_at = ?22,
-                       sync_status = 'pending',
-                       last_sync_error = NULL
-                     WHERE id = ?1 AND provider = ?2 AND source = ?3 AND source_type = ?4
-                       AND native_session_id = ?5 AND native_event_id = ?6 AND device_id = ?7
-                       AND measurement_kind = ?23 AND superseded_by_event_id IS NULL",
-                    params![
-                        event.id,
-                        event.provider,
-                        event.source,
-                        event.source_type.as_str(),
-                        event.native_session_id,
-                        event.native_event_id,
-                        event.device_id,
-                        event.occurred_at.to_rfc3339(),
-                        event.model,
-                        event.project_name,
-                        event.tokens.input_tokens,
-                        event.tokens.cached_input_tokens,
-                        event.tokens.cache_write_tokens,
-                        event.tokens.cache_write_5m_tokens,
-                        event.tokens.cache_write_1h_tokens,
-                        event.tokens.output_tokens,
-                        event.tokens.reasoning_tokens,
-                        event.tokens.total_tokens,
-                        event.estimated_api_value_usd_micros,
-                        event.native_cost_usd_ticks,
-                        event.pricing_status,
-                        updated_at.to_rfc3339(),
-                        event.measurement_kind.as_str(),
-                    ],
-                )?;
-                if updated != 1 {
-                    return Err(DatabaseError::Invalid(format!(
-                        "Claude event {} failed its constrained identity update",
-                        event.id
-                    )));
-                }
-                summary.updated += 1;
-            }
-        }
+        let summary = upsert_claude_request_events_in(&transaction, events)?;
         transaction.commit()?;
         Ok(summary)
     }
 
     /// Marks only uniquely matched legacy Grok rows as superseded. The old row remains
     /// recoverable; analytics ignore it once the authoritative completed-turn event exists.
+    #[cfg(test)]
     pub fn reconcile_grok_events(&self, events: &[UsageEvent]) -> Result<usize> {
-        use std::collections::BTreeMap;
-
-        #[derive(Default)]
-        struct TurnTotal {
-            session_id: String,
-            occurred_at: String,
-            input: i64,
-            cached: i64,
-            output: i64,
-            reasoning: i64,
-            total: i64,
-            replacement_id: String,
-        }
-
-        let mut turns = BTreeMap::<String, TurnTotal>::new();
-        for event in events.iter().filter(|event| event.provider == "grok") {
-            let Some((turn_id, _)) = event.native_event_id.split_once(":model:") else {
-                continue;
-            };
-            let key = format!("{}\u{1f}{turn_id}", event.native_session_id);
-            let turn = turns.entry(key).or_default();
-            turn.session_id.clone_from(&event.native_session_id);
-            turn.occurred_at = event.occurred_at.to_rfc3339();
-            turn.input = turn.input.saturating_add(event.tokens.input_tokens);
-            turn.cached = turn.cached.saturating_add(event.tokens.cached_input_tokens);
-            turn.output = turn.output.saturating_add(event.tokens.output_tokens);
-            turn.reasoning = turn.reasoning.saturating_add(event.tokens.reasoning_tokens);
-            turn.total = turn.total.saturating_add(event.tokens.total_tokens);
-            turn.replacement_id.clone_from(&event.id);
-        }
-
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut reconciled = 0;
-        for turn in turns.into_values() {
-            let candidates: i64 = transaction.query_row(
-                "SELECT COUNT(*) FROM usage_events
-                 WHERE provider = 'grok' AND source = 'grok_build'
-                   AND superseded_by_event_id IS NULL
-                   AND native_event_id NOT LIKE 'turn:%:model:%'
-                   AND native_session_id = ?1 AND occurred_at = ?2
-                   AND input_tokens = ?3 AND cached_input_tokens = ?4
-                   AND output_tokens = ?5 AND reasoning_tokens = ?6 AND total_tokens = ?7",
-                params![
-                    turn.session_id,
-                    turn.occurred_at,
-                    turn.input,
-                    turn.cached,
-                    turn.output,
-                    turn.reasoning,
-                    turn.total,
-                ],
-                |row| row.get(0),
-            )?;
-            if candidates != 1 {
-                continue;
-            }
-            reconciled += transaction.execute(
-                "UPDATE usage_events SET superseded_by_event_id = ?8, updated_at = ?9,
-                        sync_status = 'pending'
-                 WHERE provider = 'grok' AND source = 'grok_build'
-                   AND superseded_by_event_id IS NULL
-                   AND native_event_id NOT LIKE 'turn:%:model:%'
-                   AND native_session_id = ?1 AND occurred_at = ?2
-                   AND input_tokens = ?3 AND cached_input_tokens = ?4
-                   AND output_tokens = ?5 AND reasoning_tokens = ?6 AND total_tokens = ?7",
-                params![
-                    turn.session_id,
-                    turn.occurred_at,
-                    turn.input,
-                    turn.cached,
-                    turn.output,
-                    turn.reasoning,
-                    turn.total,
-                    turn.replacement_id,
-                    Utc::now().to_rfc3339(),
-                ],
-            )?;
-        }
+        let reconciled = reconcile_grok_events_in(&transaction, events)?;
         transaction.commit()?;
         Ok(reconciled)
     }
 
     /// Retains legacy Claude rows but supersedes one only when its former combined-input
     /// representation exactly and uniquely matches a request-level replacement.
+    #[cfg(test)]
     pub fn reconcile_claude_events(
         &self,
         events: &[UsageEvent],
         hints: &[EventReconciliation],
     ) -> Result<usize> {
-        use std::collections::HashSet;
-
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut reconciled = 0;
-        let replacements = events
-            .iter()
-            .filter(|event| event.provider == "claude")
-            .map(|event| event.id.as_str())
-            .collect::<HashSet<_>>();
-        for hint in hints.iter().filter(|hint| {
-            hint.legacy_event_id != hint.replacement_event_id
-                && replacements.contains(hint.replacement_event_id.as_str())
-        }) {
-            reconciled += transaction.execute(
-                "UPDATE usage_events SET superseded_by_event_id = ?2, updated_at = ?3,
-                        sync_status = 'pending'
-                 WHERE id = ?1 AND provider = 'claude' AND source = 'claude_code'
-                   AND superseded_by_event_id IS NULL",
-                params![
-                    hint.legacy_event_id,
-                    hint.replacement_event_id,
-                    Utc::now().to_rfc3339(),
-                ],
-            )?;
-        }
-        for event in events.iter().filter(|event| event.provider == "claude") {
-            let legacy_input = event
-                .tokens
-                .input_tokens
-                .saturating_add(event.tokens.cached_input_tokens)
-                .saturating_add(event.tokens.cache_write_tokens);
-            let occurred_at = event.occurred_at.to_rfc3339();
-            let candidates: i64 = transaction.query_row(
-                "SELECT COUNT(*) FROM usage_events
-                 WHERE provider = 'claude' AND source = 'claude_code'
-                   AND superseded_by_event_id IS NULL AND id <> ?1
-                   AND native_event_id NOT LIKE 'request:%'
-                   AND native_event_id NOT LIKE 'message:%'
-                   AND native_event_id NOT LIKE 'uuid:%'
-                   AND native_event_id NOT LIKE 'request_fingerprint:%'
-                   AND native_session_id = ?2 AND occurred_at = ?3 AND model IS ?4
-                   AND input_tokens = ?5 AND cached_input_tokens = ?6
-                   AND cache_write_tokens = 0 AND cache_write_5m_tokens = 0
-                   AND cache_write_1h_tokens = 0 AND output_tokens = ?7
-                   AND reasoning_tokens = 0 AND total_tokens = ?8",
-                params![
-                    event.id,
-                    event.native_session_id,
-                    occurred_at,
-                    event.model,
-                    legacy_input,
-                    event.tokens.cached_input_tokens,
-                    event.tokens.output_tokens,
-                    event.tokens.total_tokens,
-                ],
-                |row| row.get(0),
-            )?;
-            if candidates != 1 {
-                continue;
-            }
-            reconciled += transaction.execute(
-                "UPDATE usage_events SET superseded_by_event_id = ?9, updated_at = ?10,
-                        sync_status = 'pending'
-                 WHERE provider = 'claude' AND source = 'claude_code'
-                   AND superseded_by_event_id IS NULL AND id <> ?1
-                   AND native_event_id NOT LIKE 'request:%'
-                   AND native_event_id NOT LIKE 'message:%'
-                   AND native_event_id NOT LIKE 'uuid:%'
-                   AND native_event_id NOT LIKE 'request_fingerprint:%'
-                   AND native_session_id = ?2 AND occurred_at = ?3 AND model IS ?4
-                   AND input_tokens = ?5 AND cached_input_tokens = ?6
-                   AND cache_write_tokens = 0 AND cache_write_5m_tokens = 0
-                   AND cache_write_1h_tokens = 0 AND output_tokens = ?7
-                   AND reasoning_tokens = 0 AND total_tokens = ?8",
-                params![
-                    event.id,
-                    event.native_session_id,
-                    occurred_at,
-                    event.model,
-                    legacy_input,
-                    event.tokens.cached_input_tokens,
-                    event.tokens.output_tokens,
-                    event.tokens.total_tokens,
-                    event.id,
-                    Utc::now().to_rfc3339(),
-                ],
-            )?;
-        }
+        let reconciled = reconcile_claude_events_in(&transaction, events, hints)?;
         transaction.commit()?;
         Ok(reconciled)
     }
@@ -743,6 +412,7 @@ impl Database {
             .map_err(Into::into)
     }
 
+    #[cfg(test)]
     pub fn collector_state(&self, source_key: &str) -> Result<Option<CollectorState>> {
         self.connect()?
             .query_row(
@@ -770,6 +440,7 @@ impl Database {
             .map_err(Into::into)
     }
 
+    #[cfg(test)]
     pub fn save_collector_state(&self, state: &CollectorState) -> Result<()> {
         self.connect()?.execute(
             "INSERT INTO collector_state(source_key, provider, safe_file_fingerprint, file_size, modified_at_ms,
@@ -801,6 +472,57 @@ impl Database {
             ],
         )?;
         Ok(())
+    }
+
+    /// Opens a configured connection for callers that batch several writes into one
+    /// transaction (for example a collection pass persisting many files at once).
+    pub(crate) fn connection(&self) -> Result<Connection> {
+        self.connect()
+    }
+
+    /// Loads every checkpoint for one provider with a single query, so a collection
+    /// pass never opens a connection per source file just to discover it is unchanged.
+    pub fn load_checkpoints(&self, provider: &str) -> Result<HashMap<String, FileCheckpoint>> {
+        let connection = self.connect()?;
+        let mut statement = connection.prepare(
+            "SELECT source_key, provider, safe_file_fingerprint, file_size, modified_at_ms,
+                    last_processed_offset, parser_version, state_json, last_scan_at, last_usage_at,
+                    status, diagnostic, file_inode, file_device, checkpoint_version
+             FROM collector_state WHERE provider = ?1",
+        )?;
+        let rows = statement.query_map([provider], |row| {
+            Ok(FileCheckpoint {
+                source_key: row.get(0)?,
+                provider: row.get(1)?,
+                safe_file_fingerprint: row.get(2)?,
+                file_size: row.get(3)?,
+                modified_at_ms: row.get(4)?,
+                last_processed_offset: row.get(5)?,
+                parser_version: row.get(6)?,
+                state_json: row.get(7)?,
+                last_scan_at: parse_datetime(row.get::<_, String>(8)?, 8)?,
+                last_usage_at: parse_optional_datetime(row.get(9)?, 9)?,
+                status: row.get(10)?,
+                diagnostic: row.get(11)?,
+                file_inode: row.get(12)?,
+                file_device: row.get(13)?,
+                checkpoint_version: row.get(14)?,
+            })
+        })?;
+        let mut output = HashMap::new();
+        for row in rows {
+            let checkpoint = row?;
+            output.insert(checkpoint.source_key.clone(), checkpoint);
+        }
+        Ok(output)
+    }
+
+    pub fn collector_meta(&self, key: &str) -> Result<Option<String>> {
+        collector_meta_in(&self.connect()?, key)
+    }
+
+    pub fn set_collector_meta(&self, key: &str, value: &str) -> Result<()> {
+        set_collector_meta_in(&self.connect()?, key, value)
     }
 
     pub fn ensure_default_subscriptions(&self) -> Result<()> {
@@ -919,6 +641,503 @@ impl Database {
         self.setting(key)?
             .ok_or_else(|| DatabaseError::Invalid("Private setting was not created".into()))
     }
+}
+
+/// Transaction-scoped body of [`Database::upsert_codex_cache_write_events`]. The caller
+/// owns the transaction so many files can be persisted in one commit.
+pub(crate) fn upsert_codex_cache_write_events_in(
+    transaction: &Connection,
+    events: &[UsageEvent],
+) -> Result<EventWriteSummary> {
+    if events.is_empty() {
+        return Ok(EventWriteSummary::default());
+    }
+    for event in events {
+        validate_codex_cache_write_event(event)?;
+    }
+    let mut priced_events = events.to_vec();
+    crate::pricing::price_usage_events_in(transaction, &mut priced_events)?;
+    let mut summary = EventWriteSummary::default();
+    {
+        let mut insert = transaction.prepare_cached(INSERT_USAGE_EVENT_SQL)?;
+        for event in &priced_events {
+            if insert_usage_event(&mut insert, event)? > 0 {
+                summary.inserted += 1;
+                continue;
+            }
+
+            let stored = transaction
+                .query_row(
+                    "SELECT provider, source, source_type, native_session_id, native_event_id,
+                            device_id, measurement_kind, occurred_at, model, project_name,
+                            input_tokens, cached_input_tokens, cache_write_tokens,
+                            cache_write_5m_tokens, cache_write_1h_tokens, output_tokens,
+                            reasoning_tokens, total_tokens, updated_at, superseded_by_event_id
+                     FROM usage_events WHERE id = ?1",
+                    [&event.id],
+                    map_stored_snapshot,
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    DatabaseError::Invalid(format!(
+                        "conflicting Codex event {} disappeared during persistence",
+                        event.id
+                    ))
+                })?;
+            validate_stored_codex_identity(event, &stored)?;
+
+            // The parser upgrade only enriches the new authoritative field.
+            // In particular, a replay from an older/missing representation
+            // can never regress a known write to zero.
+            if event.tokens.cache_write_tokens <= stored.tokens.cache_write_tokens {
+                continue;
+            }
+            let updated_at = std::cmp::max(
+                Utc::now(),
+                stored
+                    .updated_at
+                    .checked_add_signed(TimeDelta::microseconds(1))
+                    .unwrap_or(stored.updated_at),
+            );
+            let updated = transaction.execute(
+                "UPDATE usage_events SET
+                   cache_write_tokens = ?8,
+                   estimated_api_value_usd_micros = ?9,
+                   pricing_status = ?10,
+                   updated_at = ?11,
+                   sync_status = 'pending',
+                   last_sync_error = NULL
+                 WHERE id = ?1 AND provider = ?2 AND source = ?3 AND source_type = ?4
+                   AND native_session_id = ?5 AND native_event_id = ?6 AND device_id = ?7
+                   AND measurement_kind = ?12 AND superseded_by_event_id IS NULL
+                   AND cache_write_tokens < ?8",
+                params![
+                    event.id,
+                    event.provider,
+                    event.source,
+                    event.source_type.as_str(),
+                    event.native_session_id,
+                    event.native_event_id,
+                    event.device_id,
+                    event.tokens.cache_write_tokens,
+                    event.estimated_api_value_usd_micros,
+                    event.pricing_status,
+                    updated_at.to_rfc3339(),
+                    event.measurement_kind.as_str(),
+                ],
+            )?;
+            if updated != 1 {
+                return Err(DatabaseError::Invalid(format!(
+                    "Codex event {} failed its constrained cache-write update",
+                    event.id
+                )));
+            }
+            summary.updated += 1;
+        }
+    }
+    Ok(summary)
+}
+
+/// Transaction-scoped body of [`Database::upsert_claude_request_events`].
+pub(crate) fn upsert_claude_request_events_in(
+    transaction: &Connection,
+    events: &[UsageEvent],
+) -> Result<EventWriteSummary> {
+    if events.is_empty() {
+        return Ok(EventWriteSummary::default());
+    }
+    for event in events {
+        validate_claude_request_event(event)?;
+    }
+    let mut summary = EventWriteSummary::default();
+    {
+        let mut insert = transaction.prepare_cached(INSERT_USAGE_EVENT_SQL)?;
+        for event in events {
+            if insert_usage_event(&mut insert, event)? > 0 {
+                summary.inserted += 1;
+                continue;
+            }
+
+            let stored = transaction
+                .query_row(
+                    "SELECT provider, source, source_type, native_session_id, native_event_id,
+                            device_id, measurement_kind, occurred_at, model, project_name,
+                            input_tokens, cached_input_tokens, cache_write_tokens,
+                            cache_write_5m_tokens, cache_write_1h_tokens, output_tokens,
+                            reasoning_tokens, total_tokens, updated_at, superseded_by_event_id
+                     FROM usage_events WHERE id = ?1",
+                    [&event.id],
+                    |row| {
+                        Ok(StoredSnapshot {
+                            provider: row.get(0)?,
+                            source: row.get(1)?,
+                            source_type: row.get(2)?,
+                            native_session_id: row.get(3)?,
+                            native_event_id: row.get(4)?,
+                            device_id: row.get(5)?,
+                            measurement_kind: row.get(6)?,
+                            occurred_at: parse_datetime(row.get(7)?, 7)?,
+                            model: row.get(8)?,
+                            project_name: row.get(9)?,
+                            tokens: TokenCounts {
+                                input_tokens: row.get(10)?,
+                                cached_input_tokens: row.get(11)?,
+                                cache_write_tokens: row.get(12)?,
+                                cache_write_5m_tokens: row.get(13)?,
+                                cache_write_1h_tokens: row.get(14)?,
+                                output_tokens: row.get(15)?,
+                                reasoning_tokens: row.get(16)?,
+                                total_tokens: row.get(17)?,
+                            },
+                            updated_at: parse_datetime(row.get(18)?, 18)?,
+                            superseded_by_event_id: row.get(19)?,
+                        })
+                    },
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    DatabaseError::Invalid(format!(
+                        "conflicting Claude event {} disappeared during persistence",
+                        event.id
+                    ))
+                })?;
+            validate_stored_claude_identity(event, &stored)?;
+            if !is_more_authoritative_snapshot(
+                &event.tokens,
+                &event.occurred_at,
+                event.model.as_deref(),
+                event.project_name.as_deref(),
+                &stored.tokens,
+                &stored.occurred_at,
+                stored.model.as_deref(),
+                stored.project_name.as_deref(),
+            ) {
+                continue;
+            }
+            let updated_at = std::cmp::max(
+                Utc::now(),
+                stored
+                    .updated_at
+                    .checked_add_signed(TimeDelta::microseconds(1))
+                    .unwrap_or(stored.updated_at),
+            );
+
+            let updated = transaction.execute(
+                "UPDATE usage_events SET
+                   occurred_at = ?8,
+                   model = COALESCE(?9, model),
+                   project_name = COALESCE(?10, project_name),
+                   input_tokens = ?11,
+                   cached_input_tokens = ?12,
+                   cache_write_tokens = ?13,
+                   cache_write_5m_tokens = ?14,
+                   cache_write_1h_tokens = ?15,
+                   output_tokens = ?16,
+                   reasoning_tokens = ?17,
+                   total_tokens = ?18,
+                   estimated_api_value_usd_micros = ?19,
+                   native_cost_usd_ticks = COALESCE(?20, native_cost_usd_ticks),
+                   pricing_status = ?21,
+                   updated_at = ?22,
+                   sync_status = 'pending',
+                   last_sync_error = NULL
+                 WHERE id = ?1 AND provider = ?2 AND source = ?3 AND source_type = ?4
+                   AND native_session_id = ?5 AND native_event_id = ?6 AND device_id = ?7
+                   AND measurement_kind = ?23 AND superseded_by_event_id IS NULL",
+                params![
+                    event.id,
+                    event.provider,
+                    event.source,
+                    event.source_type.as_str(),
+                    event.native_session_id,
+                    event.native_event_id,
+                    event.device_id,
+                    event.occurred_at.to_rfc3339(),
+                    event.model,
+                    event.project_name,
+                    event.tokens.input_tokens,
+                    event.tokens.cached_input_tokens,
+                    event.tokens.cache_write_tokens,
+                    event.tokens.cache_write_5m_tokens,
+                    event.tokens.cache_write_1h_tokens,
+                    event.tokens.output_tokens,
+                    event.tokens.reasoning_tokens,
+                    event.tokens.total_tokens,
+                    event.estimated_api_value_usd_micros,
+                    event.native_cost_usd_ticks,
+                    event.pricing_status,
+                    updated_at.to_rfc3339(),
+                    event.measurement_kind.as_str(),
+                ],
+            )?;
+            if updated != 1 {
+                return Err(DatabaseError::Invalid(format!(
+                    "Claude event {} failed its constrained identity update",
+                    event.id
+                )));
+            }
+            summary.updated += 1;
+        }
+    }
+    Ok(summary)
+}
+
+pub(crate) fn reconcile_grok_events_in(
+    transaction: &Connection,
+    events: &[UsageEvent],
+) -> Result<usize> {
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct TurnTotal {
+        session_id: String,
+        occurred_at: String,
+        input: i64,
+        cached: i64,
+        output: i64,
+        reasoning: i64,
+        total: i64,
+        replacement_id: String,
+    }
+
+    let mut turns = BTreeMap::<String, TurnTotal>::new();
+    for event in events.iter().filter(|event| event.provider == "grok") {
+        let Some((turn_id, _)) = event.native_event_id.split_once(":model:") else {
+            continue;
+        };
+        let key = format!("{}\u{1f}{turn_id}", event.native_session_id);
+        let turn = turns.entry(key).or_default();
+        turn.session_id.clone_from(&event.native_session_id);
+        turn.occurred_at = event.occurred_at.to_rfc3339();
+        turn.input = turn.input.saturating_add(event.tokens.input_tokens);
+        turn.cached = turn.cached.saturating_add(event.tokens.cached_input_tokens);
+        turn.output = turn.output.saturating_add(event.tokens.output_tokens);
+        turn.reasoning = turn.reasoning.saturating_add(event.tokens.reasoning_tokens);
+        turn.total = turn.total.saturating_add(event.tokens.total_tokens);
+        turn.replacement_id.clone_from(&event.id);
+    }
+
+    let mut reconciled = 0;
+    for turn in turns.into_values() {
+        let candidates: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM usage_events
+             WHERE provider = 'grok' AND source = 'grok_build'
+               AND superseded_by_event_id IS NULL
+               AND native_event_id NOT LIKE 'turn:%:model:%'
+               AND native_session_id = ?1 AND occurred_at = ?2
+               AND input_tokens = ?3 AND cached_input_tokens = ?4
+               AND output_tokens = ?5 AND reasoning_tokens = ?6 AND total_tokens = ?7",
+            params![
+                turn.session_id,
+                turn.occurred_at,
+                turn.input,
+                turn.cached,
+                turn.output,
+                turn.reasoning,
+                turn.total,
+            ],
+            |row| row.get(0),
+        )?;
+        if candidates != 1 {
+            continue;
+        }
+        reconciled += transaction.execute(
+            "UPDATE usage_events SET superseded_by_event_id = ?8, updated_at = ?9,
+                    sync_status = 'pending'
+             WHERE provider = 'grok' AND source = 'grok_build'
+               AND superseded_by_event_id IS NULL
+               AND native_event_id NOT LIKE 'turn:%:model:%'
+               AND native_session_id = ?1 AND occurred_at = ?2
+               AND input_tokens = ?3 AND cached_input_tokens = ?4
+               AND output_tokens = ?5 AND reasoning_tokens = ?6 AND total_tokens = ?7",
+            params![
+                turn.session_id,
+                turn.occurred_at,
+                turn.input,
+                turn.cached,
+                turn.output,
+                turn.reasoning,
+                turn.total,
+                turn.replacement_id,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+    }
+    Ok(reconciled)
+}
+
+pub(crate) fn reconcile_claude_events_in(
+    transaction: &Connection,
+    events: &[UsageEvent],
+    hints: &[EventReconciliation],
+) -> Result<usize> {
+    use std::collections::HashSet;
+
+    let mut reconciled = 0;
+    let replacements = events
+        .iter()
+        .filter(|event| event.provider == "claude")
+        .map(|event| event.id.as_str())
+        .collect::<HashSet<_>>();
+    for hint in hints.iter().filter(|hint| {
+        hint.legacy_event_id != hint.replacement_event_id
+            && replacements.contains(hint.replacement_event_id.as_str())
+    }) {
+        reconciled += transaction.execute(
+            "UPDATE usage_events SET superseded_by_event_id = ?2, updated_at = ?3,
+                    sync_status = 'pending'
+             WHERE id = ?1 AND provider = 'claude' AND source = 'claude_code'
+               AND superseded_by_event_id IS NULL",
+            params![
+                hint.legacy_event_id,
+                hint.replacement_event_id,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+    }
+    for event in events.iter().filter(|event| event.provider == "claude") {
+        let legacy_input = event
+            .tokens
+            .input_tokens
+            .saturating_add(event.tokens.cached_input_tokens)
+            .saturating_add(event.tokens.cache_write_tokens);
+        let occurred_at = event.occurred_at.to_rfc3339();
+        let candidates: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM usage_events
+             WHERE provider = 'claude' AND source = 'claude_code'
+               AND superseded_by_event_id IS NULL AND id <> ?1
+               AND native_event_id NOT LIKE 'request:%'
+               AND native_event_id NOT LIKE 'message:%'
+               AND native_event_id NOT LIKE 'uuid:%'
+               AND native_event_id NOT LIKE 'request_fingerprint:%'
+               AND native_session_id = ?2 AND occurred_at = ?3 AND model IS ?4
+               AND input_tokens = ?5 AND cached_input_tokens = ?6
+               AND cache_write_tokens = 0 AND cache_write_5m_tokens = 0
+               AND cache_write_1h_tokens = 0 AND output_tokens = ?7
+               AND reasoning_tokens = 0 AND total_tokens = ?8",
+            params![
+                event.id,
+                event.native_session_id,
+                occurred_at,
+                event.model,
+                legacy_input,
+                event.tokens.cached_input_tokens,
+                event.tokens.output_tokens,
+                event.tokens.total_tokens,
+            ],
+            |row| row.get(0),
+        )?;
+        if candidates != 1 {
+            continue;
+        }
+        reconciled += transaction.execute(
+            "UPDATE usage_events SET superseded_by_event_id = ?9, updated_at = ?10,
+                    sync_status = 'pending'
+             WHERE provider = 'claude' AND source = 'claude_code'
+               AND superseded_by_event_id IS NULL AND id <> ?1
+               AND native_event_id NOT LIKE 'request:%'
+               AND native_event_id NOT LIKE 'message:%'
+               AND native_event_id NOT LIKE 'uuid:%'
+               AND native_event_id NOT LIKE 'request_fingerprint:%'
+               AND native_session_id = ?2 AND occurred_at = ?3 AND model IS ?4
+               AND input_tokens = ?5 AND cached_input_tokens = ?6
+               AND cache_write_tokens = 0 AND cache_write_5m_tokens = 0
+               AND cache_write_1h_tokens = 0 AND output_tokens = ?7
+               AND reasoning_tokens = 0 AND total_tokens = ?8",
+            params![
+                event.id,
+                event.native_session_id,
+                occurred_at,
+                event.model,
+                legacy_input,
+                event.tokens.cached_input_tokens,
+                event.tokens.output_tokens,
+                event.tokens.total_tokens,
+                event.id,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+    }
+    Ok(reconciled)
+}
+
+/// Transaction-scoped plain insert used by batched collection passes.
+pub(crate) fn insert_usage_events_in(
+    transaction: &Connection,
+    events: &[UsageEvent],
+) -> Result<usize> {
+    let mut inserted = 0;
+    let mut statement = transaction.prepare_cached(INSERT_USAGE_EVENT_SQL)?;
+    for event in events {
+        inserted += insert_usage_event(&mut statement, event)?;
+    }
+    Ok(inserted)
+}
+
+pub(crate) fn save_checkpoint_in(
+    transaction: &Connection,
+    checkpoint: &FileCheckpoint,
+) -> Result<()> {
+    transaction
+        .prepare_cached(
+            "INSERT INTO collector_state(source_key, provider, safe_file_fingerprint, file_size, modified_at_ms,
+                    last_processed_offset, parser_version, state_json, last_scan_at, last_usage_at, status,
+                    diagnostic, file_inode, file_device, checkpoint_version)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(source_key) DO UPDATE SET
+               provider = excluded.provider,
+               safe_file_fingerprint = excluded.safe_file_fingerprint,
+               file_size = excluded.file_size,
+               modified_at_ms = excluded.modified_at_ms,
+               last_processed_offset = excluded.last_processed_offset,
+               parser_version = excluded.parser_version,
+               state_json = excluded.state_json,
+               last_scan_at = excluded.last_scan_at,
+               last_usage_at = excluded.last_usage_at,
+               status = excluded.status,
+               diagnostic = excluded.diagnostic,
+               file_inode = excluded.file_inode,
+               file_device = excluded.file_device,
+               checkpoint_version = excluded.checkpoint_version",
+        )?
+        .execute(params![
+            checkpoint.source_key,
+            checkpoint.provider,
+            checkpoint.safe_file_fingerprint,
+            checkpoint.file_size,
+            checkpoint.modified_at_ms,
+            checkpoint.last_processed_offset,
+            checkpoint.parser_version,
+            checkpoint.state_json,
+            checkpoint.last_scan_at.to_rfc3339(),
+            checkpoint.last_usage_at.map(|value| value.to_rfc3339()),
+            checkpoint.status,
+            checkpoint.diagnostic,
+            checkpoint.file_inode,
+            checkpoint.file_device,
+            checkpoint.checkpoint_version,
+        ])?;
+    Ok(())
+}
+
+pub(crate) fn collector_meta_in(connection: &Connection, key: &str) -> Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT value FROM collector_meta WHERE key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+}
+
+pub(crate) fn set_collector_meta_in(connection: &Connection, key: &str, value: &str) -> Result<()> {
+    connection.execute(
+        "INSERT INTO collector_meta(key, value, updated_at) VALUES(?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![key, value, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
 }
 
 fn insert_usage_event(
@@ -1165,7 +1384,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(preserved, (1, 0, 0, 0, None, None, 7));
+        assert_eq!(preserved, (1, 0, 0, 0, None, None, 8));
         let claude_pricing: (String, Option<i64>, Option<i64>) = connection
             .query_row(
                 "SELECT input_token_semantics, cache_write_5m_usd_micros_per_million,
@@ -1225,7 +1444,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!(preserved, ("rolling".into(), 4200, 7));
+        assert_eq!(preserved, ("rolling".into(), 4200, 8));
         connection
             .execute(
                 "INSERT INTO provider_quota_snapshots(

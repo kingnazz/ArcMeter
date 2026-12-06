@@ -71,7 +71,8 @@ pub fn run() {
             local_models::invalidate_live_state(&database)?;
             let device = database.ensure_device(app.package_info().version.to_string().as_str())?;
             database.ensure_default_subscriptions()?;
-            let _ = pricing::reprice_events(&database)?;
+            // Full revaluation only when the shipped pricing table changed.
+            let _ = pricing::reprice_if_rules_changed(&database)?;
             let _ = activity_tracking::ensure_bridge_token(&database)?;
 
             app.manage(AppState {

@@ -3,10 +3,13 @@ use crate::domain::{CollectorOutput, TokenCounts, UsageEvent, fallback_event_fin
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+#[cfg(test)]
 use std::fs::File;
+#[cfg(test)]
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+#[cfg(test)]
 pub fn parse_file(path: &Path, device_id: &str) -> CollectorOutput {
     let context = path_context(path);
     match File::open(path) {
@@ -33,22 +36,71 @@ pub fn parse_reader<R: BufRead>(reader: R, device_id: &str) -> CollectorOutput {
     parse_reader_with_context(reader, device_id, None, None)
 }
 
+#[cfg(test)]
 fn parse_reader_with_context<R: BufRead>(
     reader: R,
     device_id: &str,
     path_session_id: Option<&str>,
     path_project: Option<&str>,
 ) -> CollectorOutput {
-    let mut output = CollectorOutput::default();
-    let mut ids = HashSet::new();
+    let mut parser = GrokParser::with_context(device_id, path_session_id, path_project);
     for (index, line_result) in reader.lines().enumerate() {
-        let record_number = index + 1;
+        parser.feed(line_result.as_deref().map_err(|_| ()), index + 1);
+    }
+    parser.finish()
+}
+
+/// Streaming Grok parser. Completed turns are self-describing; the only context is the
+/// session/project implied by the `sessions/<project>/<session>/updates.jsonl` path.
+pub struct GrokParser {
+    device_id: String,
+    path_session_id: Option<String>,
+    path_project: Option<String>,
+    ids: HashSet<String>,
+    output: CollectorOutput,
+}
+
+impl GrokParser {
+    pub fn for_path(device_id: &str, path: &Path) -> Self {
+        let context = path_context(path);
+        Self::with_context(
+            device_id,
+            context.session_id.as_deref(),
+            context.project.as_deref(),
+        )
+    }
+
+    fn with_context(
+        device_id: &str,
+        path_session_id: Option<&str>,
+        path_project: Option<&str>,
+    ) -> Self {
+        Self {
+            device_id: device_id.to_owned(),
+            path_session_id: path_session_id.map(str::to_owned),
+            path_project: path_project.map(str::to_owned),
+            ids: HashSet::new(),
+            output: CollectorOutput::default(),
+        }
+    }
+
+    pub fn finish(self) -> CollectorOutput {
+        self.output
+    }
+
+    /// Feeds one record. `record_number` is the 1-based line number in the file.
+    pub fn feed(&mut self, line_result: Result<&str, ()>, record_number: usize) {
+        let output = &mut self.output;
+        let ids = &mut self.ids;
+        let device_id = self.device_id.as_str();
+        let path_session_id = self.path_session_id.as_deref();
+        let path_project = self.path_project.as_deref();
         output.records_seen += 1;
         let line = match line_result {
             Ok(line) if !line.trim().is_empty() => line,
             Ok(_) => {
                 output.records_ignored += 1;
-                continue;
+                return;
             }
             Err(_) => {
                 output.diagnostics.push(diagnostic(
@@ -57,10 +109,10 @@ fn parse_reader_with_context<R: BufRead>(
                     "A Grok Build record could not be read",
                     Some(record_number),
                 ));
-                continue;
+                return;
             }
         };
-        let record: Value = match serde_json::from_str(&line) {
+        let record: Value = match serde_json::from_str(line) {
             Ok(value) => value,
             Err(_) => {
                 output.diagnostics.push(diagnostic(
@@ -69,7 +121,7 @@ fn parse_reader_with_context<R: BufRead>(
                     "Ignored a malformed Grok Build record",
                     Some(record_number),
                 ));
-                continue;
+                return;
             }
         };
         let update = record
@@ -78,11 +130,11 @@ fn parse_reader_with_context<R: BufRead>(
             .unwrap_or(&record);
         if value_string(update.get("sessionUpdate")).as_deref() != Some("turn_completed") {
             output.records_ignored += 1;
-            continue;
+            return;
         }
         let Some(usage) = update.get("usage") else {
             output.records_ignored += 1;
-            continue;
+            return;
         };
         let Some(session_id) =
             session_id(&record, update).or_else(|| path_session_id.map(str::to_owned))
@@ -93,7 +145,7 @@ fn parse_reader_with_context<R: BufRead>(
                 "Ignored a completed Grok Build turn without session identity",
                 Some(record_number),
             ));
-            continue;
+            return;
         };
         let Some(occurred_at) = event_timestamp(&record, update) else {
             output.diagnostics.push(diagnostic(
@@ -102,7 +154,7 @@ fn parse_reader_with_context<R: BufRead>(
                 "Ignored a completed Grok Build turn without a valid timestamp",
                 Some(record_number),
             ));
-            continue;
+            return;
         };
 
         let project = project_name(&record, update).or_else(|| path_project.map(str::to_owned));
@@ -118,7 +170,7 @@ fn parse_reader_with_context<R: BufRead>(
         }
         if measured.is_empty() {
             output.records_ignored += 1;
-            continue;
+            return;
         }
 
         let source_turn_id = turn_id(update)
@@ -142,7 +194,7 @@ fn parse_reader_with_context<R: BufRead>(
         let mut inserted_for_record = 0;
         for (model, tokens, native_cost) in measured {
             if !has_usage(&tokens) {
-                continue;
+                return;
             }
             let model_identity = model.as_deref().unwrap_or("unknown-model");
             let native_event_id = format!(
@@ -170,7 +222,6 @@ fn parse_reader_with_context<R: BufRead>(
             output.records_ignored += 1;
         }
     }
-    output
 }
 
 fn fallback_turn_id(
