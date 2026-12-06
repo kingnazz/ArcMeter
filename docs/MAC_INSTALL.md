@@ -57,9 +57,9 @@ Claude Desktop and the consumer Grok web app do not expose authoritative local t
 4. Paste ArcMeter's pairing token into the extension Options page and choose **Save and test**.
 5. Keep a grok.com tab focused for a minute, then confirm a `Grok web` activity-only row appears. The extension checks the domain locally and does not send the URL, title, prompt, response, or token count.
 
-## Build and verify the personal-use artifacts
+## Build and verify local artifacts
 
-Create the private-test build with:
+Create a local test build with:
 
 ```sh
 pnpm tauri build --target aarch64-apple-darwin --bundles dmg
@@ -71,7 +71,16 @@ The default outputs are:
 - `apps/desktop/src-tauri/target/<target>/release/bundle/macos/ArcMeter.app`
 - `apps/desktop/src-tauri/target/<target>/release/bundle/dmg/ArcMeter_<version>_<arch>.dmg`
 
-ArcMeter's macOS bundles use a complete ad-hoc signature for personal use. They are not signed with an Apple Developer ID and are not notarized by Apple. Ad-hoc signing seals the app resources but does not establish a trusted publisher identity, so a normally configured Mac will still require Gatekeeper approval on first launch.
+A local build uses the complete ad-hoc signature from `tauri.conf.json` (`signingIdentity: "-"`). Ad-hoc signing seals the app resources but does not establish a trusted publisher identity, so a normally configured Mac requires Gatekeeper approval on first launch. Its designated requirement is the build's own code hash, so every rebuild is a different app to the Keychain and macOS asks again before ArcMeter can read its saved session or the Claude Code credentials used for quota display.
+
+To sign a local build with your Developer ID instead, install the certificate in your login keychain and export its full name before building:
+
+```sh
+export APPLE_SIGNING_IDENTITY="Developer ID Application: Your Name (TEAMID1234)"
+pnpm tauri build --target aarch64-apple-darwin --bundles dmg
+```
+
+Released installers are always Developer ID signed and notarized; see [Developer ID signing and notarization](#developer-id-signing-and-notarization).
 
 Verify the SHA-256 supplied by the builder before opening a trusted artifact, then verify the app inside the final DMG. Choose the expected architecture for the artifact being checked:
 
@@ -82,13 +91,45 @@ scripts/verify-macos-dmg.sh path/to/ArcMeter_<version>_aarch64.dmg arm64
 scripts/verify-macos-dmg.sh path/to/ArcMeter_<version>_x64.dmg x86_64
 ```
 
-The verifier runs `hdiutil verify`, mounts the DMG read-only, requires `codesign --verify --deep --strict --verbose=4` to pass on its `ArcMeter.app`, checks the enclosed executable with `file` and `lipo`, and prints the DMG SHA-256. A linker-generated signature on only the executable is insufficient.
+For a released installer, add the signing mode and the expected Apple team ID:
+
+```sh
+scripts/verify-macos-dmg.sh path/to/ArcMeter_<version>_aarch64.dmg arm64 developer-id TEAMID1234
+```
+
+The verifier runs `hdiutil verify`, mounts the DMG read-only, requires `codesign --verify --deep --strict --verbose=4` to pass on its `ArcMeter.app`, checks the enclosed executable with `file` and `lipo`, and prints the DMG SHA-256. A linker-generated signature on only the executable is insufficient. In the default `adhoc` mode it requires an ad-hoc signature. In `developer-id` mode it requires a `Developer ID Application` authority with the expected team ID, the hardened runtime, a designated requirement that is not pinned to one build's code hash, a stapled notarization ticket, and a Gatekeeper assessment of `Notarized Developer ID`.
 
 Tauri updater signing is independent of Apple bundle signing. `TAURI_SIGNING_PRIVATE_KEY` signs updater metadata and must not be presented as an Apple signing identity.
 
+## Developer ID signing and notarization
+
+The **Release ArcMeter** workflow refuses to build macOS installers unless these repository secrets are set in `kingnazz/ArcMeter`:
+
+- `APPLE_CERTIFICATE`: the base64-encoded `.p12` export of a **Developer ID Application** certificate and its private key (`base64 -i DeveloperID.p12 | pbcopy`)
+- `APPLE_CERTIFICATE_PASSWORD`: the password chosen when exporting that `.p12`
+- `APPLE_SIGNING_IDENTITY`: the certificate's full name, `Developer ID Application: Your Name (TEAMID1234)`
+- `APPLE_API_ISSUER`: the App Store Connect API issuer ID
+- `APPLE_API_KEY`: the App Store Connect API key ID
+- `APPLE_API_PRIVATE_KEY`: the full contents of that key's `AuthKey_<key id>.p8` file
+
+To create them:
+
+1. With an Apple Developer Program membership, open **Certificates, Identifiers & Profiles → Certificates**, add a **Developer ID Application** certificate from a certificate signing request made in Keychain Access, download it, and open it so it lands in your login keychain next to its private key.
+2. In Keychain Access, select the certificate together with its private key and export them as a password-protected `.p12`.
+3. In **App Store Connect → Users and Access → Integrations → App Store Connect API**, create a team key with the **Developer** role. Note the issuer ID and key ID and download the `.p8`; Apple only offers that download once.
+4. Add the six values as repository secrets, then delete the local `.p12` and `.p8` copies or move them into the organization's credential vault.
+
+The workflow writes the `.p8` to the runner's temporary directory for notarization only, and the Tauri bundler imports the certificate into a temporary keychain that is discarded with the runner.
+
+### Keychain prompts after the switch
+
+macOS ties each Keychain item's access list to the app's designated requirement. An ad-hoc app's requirement is its code hash, so the first Developer ID signed ArcMeter is a new app to the Keychain and macOS asks once more for ArcMeter's saved session and, if the Claude quota display is enabled, for the `Claude Code-credentials` item. Choose **Always Allow**. Later Developer ID releases keep the same requirement (team ID and bundle identifier), so updates no longer ask. Remove stale ad-hoc entries from the item's **Access Control** tab in Keychain Access if you want a clean list.
+
 ## First launch of a trusted build
 
-After comparing the DMG SHA-256 with the value supplied by the builder, drag ArcMeter to **Applications**. Because the app has no Developer ID signature or Apple notarization, open it using one of Apple's per-app approval paths:
+A released, notarized DMG opens normally: drag ArcMeter to **Applications** and launch it. The steps below apply only to ad-hoc local builds.
+
+After comparing the DMG SHA-256 with the value supplied by the builder, drag ArcMeter to **Applications**. Because an ad-hoc build has no Developer ID signature or Apple notarization, open it using one of Apple's per-app approval paths:
 
 1. In Finder, Control-click or right-click **ArcMeter.app**, choose **Open**, then confirm **Open**.
 2. If macOS blocks the first attempt, open **System Settings → Privacy & Security**, find the ArcMeter notice, choose **Open Anyway**, and confirm.
@@ -109,4 +150,4 @@ Removing quarantine is only a local launch workaround; it neither repairs nor re
 4. Quiesce supported CLI writers before the idempotency pass. The Settings **Sync now** action performs a local scan before cloud sync, so an active CLI can legitimately add events between snapshots. The tray **Sync Now** action invokes cloud sync directly and is preferable when validating a live CLI session.
 5. Use **Sync now** a second time. Confirm it uploads and downloads zero usage events, that the row count still equals the distinct event-ID and natural-key counts, and that the combined event count and token total are unchanged.
 
-For activity-only rows, also confirm the active-minute count remains unchanged after the second sync. The self-built/personal-use distribution strategy intentionally stops at complete ad-hoc bundle signing. Developer ID signing and Apple notarization are not configured.
+For activity-only rows, also confirm the active-minute count remains unchanged after the second sync.
