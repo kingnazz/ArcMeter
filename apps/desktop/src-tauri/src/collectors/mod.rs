@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod gemini;
 pub mod grok;
 pub mod ingest;
+pub mod watch;
 
 #[cfg(test)]
 use crate::db::CollectorState;
@@ -196,7 +197,8 @@ pub fn watch_roots() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Full reconciliation pass (kept for callers that want the previous behaviour).
+/// Full reconciliation pass.
+#[cfg(test)]
 pub fn scan_all(database: &Database, device_id: &str) -> ScanReport {
     scan(database, device_id, &ScanScope::Full).0
 }

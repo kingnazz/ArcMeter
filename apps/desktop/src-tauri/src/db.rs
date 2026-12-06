@@ -517,6 +517,7 @@ impl Database {
         Ok(output)
     }
 
+    #[cfg(test)]
     pub fn collector_meta(&self, key: &str) -> Result<Option<String>> {
         collector_meta_in(&self.connect()?, key)
     }
