@@ -1,5 +1,6 @@
 import { errorPreview, loadingPreview, samplePreview } from "./preview";
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { singleFlight } from "./refresh";
 import type { ActivityTrackingStatus, AuthStatus, CacheEfficiencyReport, CacheRange, DashboardSnapshot, Device, ProviderQuotaState, RangeKey, ScanReport, SessionDetail, SessionPage, SessionQuery, Subscription, SyncReport } from "../types";
 
 const previewNow = new Date().toISOString();
@@ -80,17 +81,24 @@ export async function testLocalRuntime(provider: string, endpoint: string): Prom
   return invoke<string>("test_local_runtime", { provider, endpoint });
 }
 
-export async function getDashboard(range: RangeKey): Promise<DashboardSnapshot> {
+// Concurrent identical requests share one native call.
+export const getDashboard = singleFlight((range: RangeKey) => range, async (range: RangeKey): Promise<DashboardSnapshot> => {
   if (import.meta.env.DEV && errorPreview) throw new Error("Visual QA: the local ledger could not be read. Retry after the source becomes available.");
   if (import.meta.env.DEV && loadingPreview) return new Promise<DashboardSnapshot>(() => {});
   if (import.meta.env.DEV && samplePreview) return (await import("../dev/fixtures")).dashboard(range);
   if (!isTauri()) return emptySnapshot(range);
   return invoke<DashboardSnapshot>("dashboard_snapshot", { range });
-}
+});
 
-export async function scanNow(): Promise<ScanReport> {
+export const scanNow = singleFlight(() => "scan", async (): Promise<ScanReport> => {
   if (!isTauri()) return { sources: emptySnapshot("month").sources, totalInserted: 0 };
   return invoke<ScanReport>("scan_now");
+});
+
+/** Lets the native side coalesce background refreshes while the dashboard is hidden. */
+export async function setDashboardVisibility(visible: boolean): Promise<void> {
+  if (!isTauri()) return;
+  return invoke("set_dashboard_visibility", { visible });
 }
 
 export async function getActivityPage(range: RangeKey, limit: number, offset: number): Promise<DashboardSnapshot["activity"]> {
@@ -223,11 +231,11 @@ const previewQuota: ProviderQuotaState = {
   sourceDeviceName: null,
 };
 
-export async function getClaudeQuotaStatus(): Promise<ProviderQuotaState> {
+export const getClaudeQuotaStatus = singleFlight(() => "claude", async (): Promise<ProviderQuotaState> => {
   if (import.meta.env.DEV && samplePreview) return (await import("../dev/fixtures")).quota();
   if (!isTauri()) return previewQuota;
   return invoke<ProviderQuotaState>("claude_quota_status");
-}
+});
 
 export async function setClaudeQuotaEnabled(enabled: boolean): Promise<ProviderQuotaState> {
   if (!isTauri()) return { ...previewQuota, enabled, status: enabled ? "credential_unavailable" : "not_configured" };
@@ -246,10 +254,10 @@ const previewGrokQuota: ProviderQuotaState = {
   source: "grok_cli",
 };
 
-export async function getGrokQuotaStatus(): Promise<ProviderQuotaState> {
+export const getGrokQuotaStatus = singleFlight(() => "grok", async (): Promise<ProviderQuotaState> => {
   if (!isTauri()) return previewGrokQuota;
   return invoke<ProviderQuotaState>("grok_quota_status");
-}
+});
 
 export async function setGrokQuotaEnabled(enabled: boolean): Promise<ProviderQuotaState> {
   if (!isTauri()) return { ...previewGrokQuota, enabled, status: enabled ? "credential_unavailable" : "not_configured" };

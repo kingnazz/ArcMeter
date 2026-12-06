@@ -11,7 +11,8 @@ import { RangeSelector } from "./components/RangeSelector";
 import { Settings } from "./components/Settings";
 import { LocalModels } from "./components/LocalModels";
 import { AppUpdaterProvider, UpdateBanner } from "./components/AppUpdater";
-import { getActivityPage, getClaudeQuotaStatus, getDashboard, getGrokQuotaStatus, getSetting, refreshClaudeQuota, refreshGrokQuota, renameDevice, saveSubscription, scanNow, setClaudeQuotaEnabled, setGrokQuotaEnabled, syncCloudNow } from "./lib/api";
+import { getActivityPage, getClaudeQuotaStatus, getDashboard, getGrokQuotaStatus, getSetting, refreshClaudeQuota, refreshGrokQuota, renameDevice, saveSubscription, scanNow, setClaudeQuotaEnabled, setDashboardVisibility, setGrokQuotaEnabled, syncCloudNow } from "./lib/api";
+import { createHiddenRefreshGate } from "./lib/refresh";
 import { formatRelativeTime } from "./lib/format";
 import type { DashboardSnapshot, NavKey, ProviderQuotaState, RangeKey, Subscription } from "./types";
 
@@ -78,18 +79,29 @@ export default function App() {
     const timer = window.setTimeout(() => { void load(); }, 0);
     return () => window.clearTimeout(timer);
   }, [load]);
+  // Background changes never re-render a hidden page; one refresh runs when it is shown.
+  const [hiddenGate] = useState(() => createHiddenRefreshGate(() => document.hidden));
+  useEffect(() => {
+    const onVisibility = () => {
+      void setDashboardVisibility(!document.hidden).catch(() => {});
+      hiddenGate.visibilityChanged(() => { void load(); });
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [hiddenGate, load]);
   useEffect(() => {
     if (!isTauri()) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<ProviderQuotaState>("arcmeter://quota-changed", (event) => {
+      if (document.hidden) { hiddenGate.notify(() => {}); return; }
       if (event.payload.provider === "grok") setGrokQuota(event.payload);
       else if (event.payload.provider === "claude") setClaudeQuota(event.payload);
     }).then((stop) => {
       if (disposed) stop(); else unlisten = stop;
     });
     return () => { disposed = true; unlisten?.(); };
-  }, []);
+  }, [hiddenGate]);
   useEffect(() => {
     const timer = window.setTimeout(() => { void scan(); }, 450);
     return () => window.clearTimeout(timer);
@@ -100,7 +112,7 @@ export default function App() {
     if (!isTauri()) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listen("arcmeter://data-changed", () => { void load(); }).then((stop) => {
+    void listen("arcmeter://data-changed", () => { hiddenGate.notify(() => { void load(); }); }).then((stop) => {
       if (disposed) stop();
       else unlisten = stop;
     });
@@ -108,7 +120,7 @@ export default function App() {
       disposed = true;
       unlisten?.();
     };
-  }, [load]);
+  }, [hiddenGate, load]);
 
   function changeRange(next: RangeKey) {
     if (next === range) return;
