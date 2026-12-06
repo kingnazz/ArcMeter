@@ -675,6 +675,9 @@ fn parser_version(provider: &str) -> i64 {
     }
 }
 
+/// Recomputed only when a pass wrote rows for the provider. The unary `+` keeps SQLite
+/// on the (provider, occurred_at) index: nearly every row is `measured`, so the
+/// measurement index would visit the whole ledger for each provider.
 fn provider_summary(database: &Database, provider: &str) -> crate::db::Result<ProviderSummary> {
     let connection = rusqlite::Connection::open(database.path())?;
     let (records, sessions, turns, tokens, cache_read_tokens, cache_write_tokens,
@@ -696,7 +699,7 @@ fn provider_summary(database: &Database, provider: &str) -> crate::db::Result<Pr
                         AND native_event_id NOT LIKE 'uuid:%'
                         AND native_event_id NOT LIKE 'request_fingerprint:%' THEN 1
                       ELSE 0 END), 0)
-             FROM usage_events WHERE provider = ?1 AND measurement_kind = 'measured'
+             FROM usage_events WHERE provider = ?1 AND +measurement_kind = 'measured'
                AND superseded_by_event_id IS NULL",
                 [provider],
                 |row| {
@@ -881,6 +884,8 @@ pub(crate) fn value_string(value: Option<&serde_json::Value>) -> Option<String> 
         .map(ToOwned::to_owned)
 }
 
+#[cfg(test)]
+mod bench;
 #[cfg(test)]
 mod incremental_tests;
 
