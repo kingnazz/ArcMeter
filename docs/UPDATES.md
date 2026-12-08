@@ -24,7 +24,7 @@ The updater public key is committed in `apps/desktop/src-tauri/tauri.conf.json`.
 
 Its generated password is stored as the generic Windows Credential Manager entry `ArcMeter.UpdaterSigning`. Back up both the private key and its password in the organization's secure credential vault before the first public release. Losing either one prevents all installed copies from accepting future updates.
 
-Updater signatures are separate from Windows Authenticode signing and Apple bundle code signing. Tauri updater signatures protect the update channel but do not establish an Apple-trusted publisher identity. ArcMeter's self-built/personal-use macOS strategy applies a complete ad-hoc bundle signature and intentionally does not use Developer ID signing or Apple notarization, so Gatekeeper approval is still expected.
+Updater signatures are separate from Windows Authenticode signing and Apple bundle code signing. Tauri updater signatures protect the update channel but do not establish an Apple-trusted publisher identity. Released macOS bundles are additionally signed with an Apple Developer ID Application certificate and notarized; see [MAC_INSTALL.md](MAC_INSTALL.md#developer-id-signing-and-notarization). The first Developer ID release replaces ad-hoc builds, so macOS asks once more for Keychain access after that update; later updates keep the same signing identity and do not.
 
 ## GitHub release secrets
 
@@ -34,16 +34,18 @@ Configure these repository-scoped Actions secrets only in `kingnazz/ArcMeter`:
 - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`: the updater key password
 - `ARCMETER_SUPABASE_URL`: the ArcMeter Supabase project URL
 - `ARCMETER_SUPABASE_ANON_KEY`: the active client-safe publishable/anon key
+- `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`: the base64 Developer ID Application `.p12`, its export password, and its full identity name
+- `APPLE_API_ISSUER`, `APPLE_API_KEY`, `APPLE_API_PRIVATE_KEY`: the App Store Connect API issuer ID, key ID and `.p8` contents used for notarization
 
-Do not configure Apple Developer ID or notarization secrets for the personal-use macOS build. Windows platform signing remains a separate decision. Do not put a Supabase service-role key in a desktop build or in these client configuration values.
+How to create the Apple values is described in [MAC_INSTALL.md](MAC_INSTALL.md#developer-id-signing-and-notarization). Windows platform signing remains a separate decision. Do not put a Supabase service-role key in a desktop build or in these client configuration values.
 
 ## Publishing a version
 
 1. Update the version consistently in the root and desktop `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`.
 2. Merge a fully green CI revision.
 3. Run **Release ArcMeter** manually in GitHub Actions. The workflow creates the version tag and private draft; publishing the draft must not trigger a second build.
-4. The workflow merges `src-tauri/tauri.release.conf.json`, builds Windows x64 NSIS plus ad-hoc signed macOS Apple-silicon and Intel app/DMG bundles, creates updater archives and `.sig` files, and writes `latest.json`.
-5. Test the Windows installer and both macOS installers from the draft release on clean systems. For each Mac DMG, verify its SHA-256 and run `scripts/verify-macos-dmg.sh` with the expected architecture before launch.
+4. The workflow merges `src-tauri/tauri.release.conf.json`, builds Windows x64 NSIS plus Developer ID signed and notarized macOS Apple-silicon and Intel app/DMG bundles, creates updater archives and `.sig` files, and writes `latest.json`.
+5. Test the Windows installer and both macOS installers from the draft release on clean systems. For each Mac DMG, verify its SHA-256 and run `scripts/verify-macos-dmg.sh` with the expected architecture, `developer-id` and the team ID before launch. The workflow already runs the same check.
 6. Publish the draft. Only then does GitHub's `releases/latest` endpoint expose the update to installed apps.
 7. From the previous ArcMeter version, check that the update is offered, install it, and verify the new version and local database remain intact.
 
