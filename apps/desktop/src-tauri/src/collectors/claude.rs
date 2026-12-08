@@ -5,8 +5,11 @@ use crate::domain::{
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs::File;
+#[cfg(test)]
 use std::io::{BufRead, BufReader};
+#[cfg(test)]
 use std::path::Path;
 
 struct Candidate {
@@ -28,6 +31,7 @@ impl Candidate {
     }
 }
 
+#[cfg(test)]
 pub fn parse_file(path: &Path, device_id: &str) -> CollectorOutput {
     match File::open(path) {
         Ok(file) => parse_reader(BufReader::new(file), device_id),
@@ -43,11 +47,46 @@ pub fn parse_file(path: &Path, device_id: &str) -> CollectorOutput {
     }
 }
 
+#[cfg(test)]
 pub fn parse_reader<R: BufRead>(reader: R, device_id: &str) -> CollectorOutput {
-    let mut output = CollectorOutput::default();
-    let mut requests = BTreeMap::<String, Candidate>::new();
+    let mut parser = ClaudeParser::new(device_id);
     for (index, line_result) in reader.lines().enumerate() {
-        let record_number = index + 1;
+        parser.feed(line_result.as_deref().map_err(|_| ()), index + 1);
+    }
+    parser.finish()
+}
+
+/// Streaming Claude parser. Claude records carry their own identity, so resuming at a
+/// byte offset needs no parser context beyond the line number.
+pub struct ClaudeParser {
+    device_id: String,
+    requests: BTreeMap<String, Candidate>,
+    output: CollectorOutput,
+}
+
+impl ClaudeParser {
+    pub fn new(device_id: &str) -> Self {
+        Self {
+            device_id: device_id.to_owned(),
+            requests: BTreeMap::new(),
+            output: CollectorOutput::default(),
+        }
+    }
+
+    pub fn finish(mut self) -> CollectorOutput {
+        self.output.events = self
+            .requests
+            .into_values()
+            .map(|candidate| candidate.event)
+            .collect();
+        self.output
+    }
+
+    /// Feeds one record. `record_number` is the 1-based line number in the file.
+    pub fn feed(&mut self, line_result: Result<&str, ()>, record_number: usize) {
+        let output = &mut self.output;
+        let requests = &mut self.requests;
+        let device_id = self.device_id.as_str();
         output.records_seen += 1;
         let Ok(line) = line_result else {
             output.diagnostics.push(diagnostic(
@@ -56,13 +95,13 @@ pub fn parse_reader<R: BufRead>(reader: R, device_id: &str) -> CollectorOutput {
                 "A Claude Code CLI record could not be read",
                 Some(record_number),
             ));
-            continue;
+            return;
         };
         if line.trim().is_empty() {
             output.records_ignored += 1;
-            continue;
+            return;
         }
-        let record: Value = match serde_json::from_str(&line) {
+        let record: Value = match serde_json::from_str(line) {
             Ok(record) => record,
             Err(_) => {
                 output.diagnostics.push(diagnostic(
@@ -71,7 +110,7 @@ pub fn parse_reader<R: BufRead>(reader: R, device_id: &str) -> CollectorOutput {
                     "Ignored a malformed Claude Code CLI record",
                     Some(record_number),
                 ));
-                continue;
+                return;
             }
         };
         if record
@@ -80,15 +119,15 @@ pub fn parse_reader<R: BufRead>(reader: R, device_id: &str) -> CollectorOutput {
             .is_some_and(|record_type| record_type != "assistant")
         {
             output.records_ignored += 1;
-            continue;
+            return;
         }
         let Some(message) = record.get("message") else {
             output.records_ignored += 1;
-            continue;
+            return;
         };
         let Some(usage) = message.get("usage") else {
             output.records_ignored += 1;
-            continue;
+            return;
         };
         let Some(session_id) = value_string(record.get("sessionId"))
             .or_else(|| value_string(record.get("session_id")))
@@ -99,7 +138,7 @@ pub fn parse_reader<R: BufRead>(reader: R, device_id: &str) -> CollectorOutput {
                 "Ignored a Claude Code CLI usage record without session identity",
                 Some(record_number),
             ));
-            continue;
+            return;
         };
         let Some(occurred_at) = parse_timestamp(record.get("timestamp")) else {
             output.diagnostics.push(diagnostic(
@@ -108,7 +147,7 @@ pub fn parse_reader<R: BufRead>(reader: R, device_id: &str) -> CollectorOutput {
                 "Ignored a Claude Code CLI usage record without a valid timestamp",
                 Some(record_number),
             ));
-            continue;
+            return;
         };
 
         // Anthropic reports fresh input, cache reads, cache creation, and output as
@@ -215,11 +254,6 @@ pub fn parse_reader<R: BufRead>(reader: R, device_id: &str) -> CollectorOutput {
             }
         }
     }
-    output.events = requests
-        .into_values()
-        .map(|candidate| candidate.event)
-        .collect();
-    output
 }
 
 #[cfg(test)]

@@ -120,7 +120,7 @@ pub fn save_detection(
     previous: &LocalRuntime,
     detected: std::result::Result<Vec<LocalModel>, &str>,
     device_id: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let now = Utc::now();
     let (status, message, mut models) = match detected {
         Ok(models) => ("healthy", "Detected · read-only connection", models),
@@ -168,6 +168,15 @@ pub fn save_detection(
             }
         }
     }
+    let observations_empty = observations.is_empty();
+    let changed = !observations_empty
+        || previous.status != status
+        || previous.models.len() != models.len()
+        || previous
+            .models
+            .iter()
+            .zip(&models)
+            .any(|(old, new)| old.id != new.id || old.loaded != new.loaded);
     for (model, state) in observations {
         let id = hex::encode(Sha256::digest(format!(
             "{}:{device_id}:{state}:{model:?}:{now}",
@@ -180,33 +189,89 @@ pub fn save_detection(
         detected_at=CASE WHEN ?2='healthy' THEN ?3 ELSE detected_at END, diagnostic=?4, models_json=?5 WHERE provider=?1",
         params![previous.provider, status, now.to_rfc3339(), message,
             serde_json::to_string(&models).unwrap_or_else(|_| "[]".into())])?;
-    transaction.execute("DELETE FROM local_runtime_observations WHERE observed_at < datetime('now','-90 days')
-        OR id IN (SELECT id FROM local_runtime_observations ORDER BY observed_at DESC LIMIT -1 OFFSET 10000)", [])?;
+    if !observations_empty {
+        // Retention only needs enforcing when something was added.
+        transaction.execute("DELETE FROM local_runtime_observations WHERE observed_at < datetime('now','-90 days')
+            OR id IN (SELECT id FROM local_runtime_observations ORDER BY observed_at DESC LIMIT -1 OFFSET 10000)", [])?;
+    }
     transaction.commit()?;
-    Ok(())
+    Ok(changed)
 }
 
-pub async fn refresh(database: &Database, device_id: &str) -> Result<()> {
+/// Result of probing one runtime endpoint.
+#[derive(Debug, Clone)]
+pub struct ProbeOutcome {
+    pub provider: String,
+    pub status: String,
+    pub model_loaded: bool,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RefreshOutcome {
+    pub probes: Vec<ProbeOutcome>,
+    /// Whether the oMLX history was actually read (it is skipped when unchanged).
+    pub history_read: bool,
+}
+
+impl RefreshOutcome {
+    pub fn changed(&self) -> bool {
+        self.history_read || self.probes.iter().any(|probe| probe.changed)
+    }
+}
+
+/// Probes the enabled runtimes in `only` (all enabled runtimes when `None`) and reads
+/// the oMLX history when it changed.
+pub async fn refresh_providers(
+    database: &Database,
+    device_id: &str,
+    only: Option<&[String]>,
+) -> Result<RefreshOutcome> {
+    let mut outcome = RefreshOutcome::default();
+    let mut omlx_enabled = false;
     for runtime in runtimes(database)? {
         if !runtime.enabled {
             continue;
         }
-        let detected = providers::detect(&runtime.provider, &runtime.endpoint).await;
-        save_detection(database, &runtime, detected, device_id)?;
-    }
-    let database = database.clone();
-    let device_id = device_id.to_owned();
-    tauri::async_runtime::spawn_blocking(move || {
-        let enabled = runtimes(&database)?
-            .iter()
-            .any(|r| r.provider == "omlx" && r.enabled);
-        if enabled {
-            omlx::collect(&database, &device_id)?;
+        omlx_enabled |= runtime.provider == "omlx";
+        if only.is_some_and(|only| !only.contains(&runtime.provider)) {
+            continue;
         }
-        Ok(())
-    })
-    .await
-    .map_err(|_| DatabaseError::Invalid("Local history worker unavailable".into()))?
+        let detected = providers::detect(&runtime.provider, &runtime.endpoint).await;
+        let model_loaded = detected
+            .as_ref()
+            .is_ok_and(|models| models.iter().any(|model| model.loaded == Some(true)));
+        let status = if detected.is_ok() {
+            "healthy"
+        } else {
+            "unavailable"
+        };
+        let changed = save_detection(database, &runtime, detected, device_id)?;
+        outcome.probes.push(ProbeOutcome {
+            provider: runtime.provider.clone(),
+            status: status.into(),
+            model_loaded,
+            changed,
+        });
+    }
+    if omlx_enabled {
+        let database = database.clone();
+        let device_id = device_id.to_owned();
+        outcome.history_read =
+            tauri::async_runtime::spawn_blocking(move || omlx::collect(&database, &device_id))
+                .await
+                .map_err(|_| DatabaseError::Invalid("Local history worker unavailable".into()))??;
+    }
+    Ok(outcome)
+}
+
+/// Enabled runtime providers, for scheduling.
+pub fn enabled_providers(database: &Database) -> Result<Vec<String>> {
+    Ok(runtimes(database)?
+        .into_iter()
+        .filter(|runtime| runtime.enabled)
+        .map(|runtime| runtime.provider)
+        .collect())
 }
 
 pub fn snapshot(database: &Database) -> Result<LocalModelsSnapshot> {

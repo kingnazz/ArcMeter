@@ -33,18 +33,18 @@ pub async fn cache_efficiency(
     .map_err(|error| error.to_string())
 }
 
+/// Explicit "collect now". Joins a full pass that is already running (single-flight)
+/// instead of queueing a second identical one.
 #[tauri::command]
-pub async fn scan_now(state: State<'_, AppState>) -> Result<ScanReport, String> {
-    let _guard = state.scan_lock.lock().await;
-    let _ = crate::local_models::refresh(&state.database, &state.device_id).await;
-    let database = state.database.clone();
-    let device_id = state.device_id.clone();
-    let report =
-        tauri::async_runtime::spawn_blocking(move || collectors::scan_all(&database, &device_id))
-            .await
-            .map_err(|error| error.to_string())?;
-    *state.last_scan.lock().await = report.clone();
-    Ok(report)
+pub async fn scan_now(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ScanReport, String> {
+    let ticket = state.full_passes.ticket();
+    crate::probe_local_runtimes(&app, &state, None).await;
+    crate::run_collection(&app, collectors::ScanScope::Full, Some(ticket))
+        .await
+        .ok_or_else(|| "Collection is unavailable".to_owned())
 }
 
 #[tauri::command]
@@ -54,9 +54,13 @@ pub async fn configure_local_runtime(
     endpoint: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let _guard = state.scan_lock.lock().await;
+    let _guard = state.local_lock.lock().await;
     crate::local_models::configure(&state.database, &provider, enabled, endpoint.as_deref())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // Probe the new configuration promptly instead of waiting out a backoff.
+    crate::lock(&state.discovery).reset(&provider);
+    state.discovery_wake.notify_one();
+    Ok(())
 }
 
 #[tauri::command]
@@ -66,7 +70,7 @@ pub async fn test_local_runtime(
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     // Tests the draft value without persisting it or changing analytics.
-    let _guard = state.scan_lock.lock().await;
+    let _guard = state.local_lock.lock().await;
     if !crate::local_models::providers::PROVIDERS.contains(&provider.as_str()) {
         return Err("Unsupported runtime".into());
     }
@@ -74,6 +78,23 @@ pub async fn test_local_runtime(
         .await
         .map(|models| format!("Connected · {} models available", models.len()))
         .map_err(str::to_owned)
+}
+
+/// The dashboard reports `document.visibilityState` so background changes are coalesced
+/// while it is hidden, minimized or occluded.
+#[tauri::command]
+pub fn set_dashboard_visibility(visible: bool, app: tauri::AppHandle) {
+    crate::set_document_visible(&app, visible);
+}
+
+/// Lightweight internal counters for collector, scheduler and UI notification work.
+#[tauri::command]
+pub fn collector_diagnostics(state: State<'_, AppState>) -> crate::runtime::RuntimeDiagnostics {
+    let mut diagnostics = crate::lock(&state.diagnostics).clone();
+    diagnostics.ui = crate::lock(&state.ui).clone();
+    diagnostics.lifecycle = crate::lock(&state.lifecycle).snapshot();
+    diagnostics.discovery = crate::lock(&state.discovery).snapshot();
+    diagnostics
 }
 
 #[tauri::command]

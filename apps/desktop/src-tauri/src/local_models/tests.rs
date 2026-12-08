@@ -168,6 +168,23 @@ fn ollama_running_inventory_multiple_models_and_unload_reload() {
 }
 
 #[test]
+fn unchanged_polls_report_no_change_so_the_dashboard_is_not_refreshed() {
+    let now = Utc::now();
+    let models = providers::parse_models("ollama", &fixture("ollama"), now).unwrap();
+    let (_dir, db, device) = database();
+    let initial = runtimes(&db).unwrap().remove(1);
+    assert!(save_detection(&db, &initial, Ok(models.clone()), &device).unwrap());
+    for _ in 0..3 {
+        let previous = runtimes(&db).unwrap().remove(1);
+        assert!(!save_detection(&db, &previous, Ok(models.clone()), &device).unwrap());
+    }
+    let previous = runtimes(&db).unwrap().remove(1);
+    assert!(save_detection(&db, &previous, Err("Server unavailable"), &device).unwrap());
+    let previous = runtimes(&db).unwrap().remove(1);
+    assert!(!save_detection(&db, &previous, Err("Server unavailable"), &device).unwrap());
+}
+
+#[test]
 fn long_model_ids_remain_exact_and_repair_legacy_truncation_without_new_buckets() {
     let (dir, db, device) = database();
     let path = dir.path().join("usage.sqlite3");

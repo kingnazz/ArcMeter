@@ -3,6 +3,7 @@ use crate::domain::{TokenCounts, UsageEvent};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -184,6 +185,112 @@ fn add_optional_component(total: &mut i64, complete: &mut bool, tokens: i64, rat
     }
 }
 
+const PRICING_FINGERPRINT_KEY: &str = "pricing_fingerprint";
+
+/// Stable digest of the versioned pricing table. The ledger only needs a full
+/// revaluation when this changes (pricing rows are shipped through migrations).
+pub(crate) fn pricing_fingerprint(connection: &Connection) -> DatabaseResult<String> {
+    let mut statement = connection.prepare(
+        "SELECT provider, model_pattern, effective_from, min_input_tokens, max_input_tokens,
+                input_usd_micros_per_million, cached_input_usd_micros_per_million,
+                cache_write_5m_usd_micros_per_million, cache_write_1h_usd_micros_per_million,
+                input_token_semantics, output_usd_micros_per_million, reasoning_pricing_behavior,
+                reasoning_usd_micros_per_million, version
+         FROM pricing ORDER BY provider, model_pattern, effective_from, min_input_tokens, version",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut digest = Sha256::new();
+    while let Some(row) = rows.next()? {
+        for index in 0..14 {
+            let value: rusqlite::types::Value = row.get(index)?;
+            digest.update(format!("{value:?}").as_bytes());
+            digest.update([0x1f]);
+        }
+        digest.update([0x1e]);
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+
+/// Full revaluation only when the pricing table differs from the one the ledger was
+/// last valued with. Returns `Some(changed_rows)` when a full reprice ran.
+pub fn reprice_if_rules_changed(database: &Database) -> DatabaseResult<Option<usize>> {
+    let connection = Connection::open(database.path())?;
+    let fingerprint = pricing_fingerprint(&connection)?;
+    if crate::db::collector_meta_in(&connection, PRICING_FINGERPRINT_KEY)?.as_deref()
+        == Some(fingerprint.as_str())
+    {
+        return Ok(None);
+    }
+    drop(connection);
+    let changed = reprice_events(database)?;
+    database.set_collector_meta(PRICING_FINGERPRINT_KEY, &fingerprint)?;
+    Ok(Some(changed))
+}
+
+/// Revalues only the given rows (e.g. the rows one collection pass just wrote or a
+/// sync just downloaded) with the same rules and comparison as [`reprice_events`].
+pub(crate) fn reprice_ids_in(connection: &Connection, ids: &[String]) -> DatabaseResult<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let rules = load_pricing_rules(connection)?;
+    let mut select = connection.prepare_cached(
+        "SELECT provider, model, occurred_at, input_tokens, cached_input_tokens,
+                cache_write_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
+                output_tokens, reasoning_tokens, total_tokens,
+                estimated_api_value_usd_micros, pricing_status
+         FROM usage_events
+         WHERE id = ?1 AND measurement_kind = 'measured' AND model IS NOT NULL
+           AND superseded_by_event_id IS NULL",
+    )?;
+    let mut update = connection.prepare_cached(
+        "UPDATE usage_events
+         SET estimated_api_value_usd_micros = ?2, pricing_status = ?3,
+             updated_at = ?4, sync_status = 'pending'
+         WHERE id = ?1",
+    )?;
+    let mut changed = 0;
+    for id in ids {
+        let Some(event) = select
+            .query_row([id], |row| {
+                Ok(PricingInput {
+                    id: id.clone(),
+                    provider: row.get(0)?,
+                    model: row.get(1)?,
+                    occurred_at: row.get(2)?,
+                    tokens: TokenCounts {
+                        input_tokens: row.get(3)?,
+                        cached_input_tokens: row.get(4)?,
+                        cache_write_tokens: row.get(5)?,
+                        cache_write_5m_tokens: row.get(6)?,
+                        cache_write_1h_tokens: row.get(7)?,
+                        output_tokens: row.get(8)?,
+                        reasoning_tokens: row.get(9)?,
+                        total_tokens: row.get(10)?,
+                    },
+                    previous_value: row.get(11)?,
+                    previous_status: row.get(12)?,
+                })
+            })
+            .optional()?
+        else {
+            continue;
+        };
+        let (value, status) = price_event_fields_with_rules(
+            &rules,
+            &event.provider,
+            &event.model,
+            &event.occurred_at,
+            &event.tokens,
+        );
+        if event.previous_value == value && event.previous_status == status {
+            continue;
+        }
+        changed += update.execute(params![event.id, value, status, Utc::now().to_rfc3339()])?;
+    }
+    Ok(changed)
+}
+
 /// Revalues measured events from versioned, local pricing metadata. Unknown models and
 /// unsupported context tiers intentionally remain unavailable.
 pub fn reprice_events(database: &Database) -> DatabaseResult<usize> {
@@ -249,9 +356,21 @@ pub fn reprice_events(database: &Database) -> DatabaseResult<usize> {
 
 /// Prices parsed events before they enter the ledger. This lets a cumulative
 /// Claude revision update its counters and derived value in one local write.
+#[cfg(test)]
 pub fn price_usage_events(database: &Database, events: &mut [UsageEvent]) -> DatabaseResult<()> {
     let connection = Connection::open(database.path())?;
-    let rules = load_pricing_rules(&connection)?;
+    price_usage_events_in(&connection, events)
+}
+
+/// Connection/transaction-scoped variant of [`price_usage_events`].
+pub(crate) fn price_usage_events_in(
+    connection: &Connection,
+    events: &mut [UsageEvent],
+) -> DatabaseResult<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let rules = load_pricing_rules(connection)?;
     for event in events {
         if event.model.is_none() {
             event.model = connection

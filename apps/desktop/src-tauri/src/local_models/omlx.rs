@@ -7,6 +7,8 @@ use directories::UserDirs;
 use rusqlite::{Connection, OpenFlags, params};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const SOURCE: &str = "omlx_usage_hourly";
 
@@ -18,24 +20,87 @@ struct HighWater {
     requests: Option<i64>,
 }
 
-pub fn collect(database: &Database, device: &str) -> Result<()> {
+/// How often the history is re-read even when its files look unchanged.
+const FORCED_REREAD: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileSignature {
+    size: u64,
+    modified_ns: u128,
+}
+
+fn signature(path: &Path) -> Option<FileSignature> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(FileSignature {
+        size: metadata.len(),
+        modified_ns: metadata
+            .modified()
+            .ok()
+            .and_then(|value| value.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |value| value.as_nanos()),
+    })
+}
+
+/// (database, wal) signatures, last status and the time of the last real read.
+type SeenHistory = (
+    Option<FileSignature>,
+    Option<FileSignature>,
+    &'static str,
+    Instant,
+);
+
+fn seen() -> &'static Mutex<HashMap<std::path::PathBuf, SeenHistory>> {
+    static SEEN: OnceLock<Mutex<HashMap<std::path::PathBuf, SeenHistory>>> = OnceLock::new();
+    SEEN.get_or_init(Default::default)
+}
+
+/// Reads the oMLX history when it changed. Returns whether the source was read.
+pub fn collect(database: &Database, device: &str) -> Result<bool> {
     let base = std::env::var_os("OMLX_BASE_PATH")
         .map(std::path::PathBuf::from)
         .or_else(|| UserDirs::new().map(|d| d.home_dir().join(".omlx")));
-    let status = match base {
-        Some(base) if base.join("usage.sqlite3").is_file() => {
-            match collect_path(database, device, &base.join("usage.sqlite3")) {
-                Ok(()) => "available",
-                Err(_) => "unavailable",
-            }
-        }
+    let source = base.map(|base| base.join("usage.sqlite3"));
+    let current = source.as_deref().map(|path| {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        (signature(path), signature(Path::new(&wal)))
+    });
+    let key = database.path().to_path_buf();
+    let previous = seen()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&key)
+        .copied();
+    if let (Some((db_signature, wal_signature)), Some((seen_db, seen_wal, _, read_at))) =
+        (current, previous)
+        && db_signature.is_some()
+        && db_signature == seen_db
+        && wal_signature == seen_wal
+        && read_at.elapsed() < FORCED_REREAD
+    {
+        return Ok(false);
+    }
+    let status = match source.as_deref() {
+        Some(path) if path.is_file() => match collect_path(database, device, path) {
+            Ok(()) => "available",
+            Err(_) => "unavailable",
+        },
         _ => "not_found",
     };
+    let (db_signature, wal_signature) = current.unwrap_or((None, None));
+    let unchanged_status = previous.is_some_and(|(_, _, previous, _)| previous == status);
+    seen()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(key, (db_signature, wal_signature, status, Instant::now()));
+    if unchanged_status {
+        return Ok(status != "not_found");
+    }
     // No source path or underlying SQLite error reaches diagnostics or sync.
     Connection::open(database.path())?.execute("INSERT INTO app_settings(key,value,updated_at)
         VALUES('local_omlx_history_status',?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
         params![status, Utc::now().to_rfc3339()])?;
-    Ok(())
+    Ok(status != "not_found")
 }
 
 pub fn collect_path(database: &Database, device: &str, path: &Path) -> Result<()> {

@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { SESSION_EXPIRED_MESSAGE, SessionExpiredError, syncCloudNow } from "./api";
+import { SESSION_EXPIRED_MESSAGE, SessionExpiredError, getDashboard, scanNow, syncCloudNow } from "./api";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), isTauri: () => true }));
 
@@ -31,5 +31,23 @@ describe("native sync error contract", () => {
     vi.mocked(invoke).mockResolvedValue(report);
     await expect(syncCloudNow()).resolves.toEqual(report);
     expect(invoke).toHaveBeenCalledExactlyOnceWith("sync_now");
+  });
+});
+
+describe("refresh deduplication", () => {
+  beforeEach(() => { vi.mocked(invoke).mockReset(); });
+
+  it("coalesces concurrent dashboard loads for the same range", async () => {
+    vi.mocked(invoke).mockResolvedValue({ range: "today" });
+    await Promise.all([getDashboard("today"), getDashboard("today"), getDashboard("today")]);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("dashboard_snapshot", { range: "today" });
+    await Promise.all([getDashboard("today"), getDashboard("month")]);
+    expect(invoke).toHaveBeenCalledTimes(3);
+  });
+
+  it("joins an in-flight collection instead of starting another", async () => {
+    vi.mocked(invoke).mockResolvedValue({ sources: [], totalInserted: 0 });
+    await Promise.all([scanNow(), scanNow()]);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("scan_now");
   });
 });

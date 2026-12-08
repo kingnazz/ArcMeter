@@ -376,6 +376,7 @@ fn apply_remote_events(database: &Database, rows: &[Value]) -> Result<usize, Syn
     let mut connection = Connection::open(database.path())?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut applied = 0;
+    let mut applied_ids = Vec::new();
     for row in rows {
         let Some(id) = string(row, "id") else {
             continue;
@@ -388,7 +389,7 @@ fn apply_remote_events(database: &Database, rows: &[Value]) -> Result<usize, Syn
         {
             continue;
         }
-        applied += transaction.execute(
+        let changed = transaction.execute(
             "INSERT INTO usage_events(id, provider, source, source_type, native_session_id, native_event_id, occurred_at,
                model, project_name, input_tokens, cached_input_tokens, cache_write_tokens, output_tokens,
                cache_write_5m_tokens, cache_write_1h_tokens, reasoning_tokens, total_tokens,
@@ -421,8 +422,21 @@ fn apply_remote_events(database: &Database, rows: &[Value]) -> Result<usize, Syn
               string(row,"measurement_kind"), string(row,"device_id"), string(row,"created_at"),
               string(row,"updated_at"), row.get("superseded_by_event_id").and_then(Value::as_str)],
         )?;
+        if changed > 0 {
+            applied += changed;
+            applied_ids.push(id.to_owned());
+        }
     }
+    // Remote rows are valued with this device's pricing rules exactly as the former
+    // whole-ledger revaluation after every collection pass did, but only these rows.
+    crate::pricing::reprice_ids_in(&transaction, &applied_ids).map_err(|error| match error {
+        crate::db::DatabaseError::Sql(error) => SyncError::Database(error),
+        crate::db::DatabaseError::Invalid(message) => SyncError::InvalidRemote(message),
+    })?;
     transaction.commit()?;
+    if applied > 0 {
+        crate::collectors::invalidate_summaries(database);
+    }
     Ok(applied)
 }
 
