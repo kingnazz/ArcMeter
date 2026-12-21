@@ -357,7 +357,7 @@ pub fn run() {
 
 #[cfg(not(test))]
 async fn refresh_quotas(app: &tauri::AppHandle, state: &AppState) {
-    if quota::is_enabled(&state.database) {
+    if quota::should_refresh_claude_in_background(&state.database) {
         let result = quota::refresh_claude(&state.database, &state.quota_runtime).await;
         notify_quota_changed(app, result);
     }
