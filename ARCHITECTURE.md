@@ -42,7 +42,7 @@ The app opens SQLite and resolves the persistent local device ID before creating
 
 Close-to-tray is a persisted local preference. Autostart uses the official Tauri plugin with Launch Agent on macOS and the native Windows mechanism.
 
-When Claude live limits are enabled, Rust refreshes shortly after startup, every five minutes, after a system resume event, and on manual request. An atomic in-flight gate coalesces simultaneous refreshes. Positive `Retry-After` values are honored; otherwise failures use a five-minute exponential cooldown capped at one hour. Failures never delete the latest successful snapshot.
+When Claude live limits are enabled on non-macOS platforms, Rust refreshes shortly after startup, every five minutes, after a system resume event, and on manual request. On macOS, background refresh is disabled to prevent unexpected Keychain dialogs. A requested refresh is explicit and snapshots older than five minutes are marked stale. Local Claude usage collection is unaffected. An atomic in-flight gate coalesces simultaneous refreshes. Positive `Retry-After` values are honored; otherwise failures use a five-minute exponential cooldown capped at one hour. Failures never delete the latest successful snapshot.
 
 ## Incremental collection
 
