@@ -226,7 +226,7 @@ export function Settings({ initialSection = "general", data, claudeQuota, grokQu
           <span className="setting-row-icon"><Gauge /></span>
           <div>
             <strong>Claude live limits <small>Experimental</small></strong>
-            <p>Reads your existing Claude Code sign-in locally to show server-reported usage limits. Credentials never leave this device except when sent directly to Anthropic.</p>
+            <p>Experimental server-reported usage limits. On macOS, automatic refresh is paused to prevent unexpected Keychain prompts. Refresh now updates the snapshot only when requested. Local Claude usage tracking continues normally.</p>
             <span className={`quota-setting-status quota-setting-${claudeQuota?.status ?? "not_configured"}`}>
               {claudeQuota?.enabled ? claudeQuota.message : "Not connected"}
               {claudeQuota?.observedAt ? ` Last refreshed ${formatRelativeTime(claudeQuota.observedAt)}.` : ""}
