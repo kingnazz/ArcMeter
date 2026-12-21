@@ -213,6 +213,11 @@ pub fn is_enabled(database: &Database) -> bool {
     is_provider_enabled(database, Provider::Claude)
 }
 
+// macOS may present an interactive Keychain prompt; never trigger it from a background task.
+pub(crate) fn should_refresh_claude_in_background(database: &Database) -> bool {
+    !cfg!(target_os = "macos") && is_enabled(database)
+}
+
 pub fn is_grok_enabled(database: &Database) -> bool {
     is_provider_enabled(database, Provider::Grok)
 }
@@ -536,7 +541,10 @@ fn load_provider_state(
             None,
             None,
         ));
-    let stale = !windows.is_empty() && status != QuotaHealth::Healthy;
+    let manual_snapshot_aged = provider == Provider::Claude
+        && cfg!(target_os = "macos")
+        && observed_at.is_some_and(|value| Utc::now() - value >= TimeDelta::minutes(5));
+    let stale = !windows.is_empty() && (status != QuotaHealth::Healthy || manual_snapshot_aged);
     let analyses = observed_at
         .zip(source_device_id.as_deref())
         .map(|(observed, device_id)| {
@@ -980,6 +988,34 @@ mod tests {
             period_starts_at: None,
             resets_at: Some(reset.parse().unwrap()),
         }]
+    }
+
+    #[test]
+    fn background_claude_refresh_respects_platform_and_preference() {
+        let (_directory, database) = database();
+        assert!(is_enabled(&database));
+        assert_eq!(
+            should_refresh_claude_in_background(&database),
+            !cfg!(target_os = "macos")
+        );
+        set_enabled(&database, false).unwrap();
+        assert!(!should_refresh_claude_in_background(&database));
+    }
+
+    #[test]
+    fn older_manual_claude_snapshot_is_stale_on_macos() {
+        let (_directory, database) = database();
+        let observed = Utc::now() - TimeDelta::minutes(10);
+        persist_success(
+            &database,
+            &windows(4_763, "2026-08-31T14:00:00Z"),
+            None,
+            observed,
+        )
+        .unwrap();
+        let state = load_state(&database).unwrap();
+        assert!(!state.windows.is_empty());
+        assert_eq!(state.stale, cfg!(target_os = "macos"));
     }
 
     #[test]
