@@ -2,7 +2,7 @@
 //! two builds of this program to stand in for an app update. Not part of the app.
 
 #[cfg(target_os = "macos")]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "../src/keychain.rs"]
 mod keychain;
 
