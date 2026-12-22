@@ -39,7 +39,7 @@ static void dump_acl(SecKeychainItemRef item) {
       if (data) { printf("%.*s ", (int)CFDataGetLength(data), (const char *)CFDataGetBytePtr(data)); CFRelease(data); }
     }
     if (apps) printf("]");
-    if (desc) { char b[4096] = ""; CFStringGetCString(desc, b, sizeof b, kCFStringEncodingUTF8); printf(" desc=%.900s", b); }
+    if (desc) { char b[4096] = ""; CFStringGetCString(desc, b, sizeof b, kCFStringEncodingUTF8); printf(" desc=%.1800s", b); }
     printf("\n");
   }
 }

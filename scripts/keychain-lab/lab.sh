@@ -2,7 +2,7 @@
 # Investigation: what revokes an "Always Allow" grant? Synthetic values only.
 set -u
 cd "$(dirname "$0")"
-W="$(mktemp -d)"; KC="$W/lab.keychain-db"; PW=lab
+W="$(mktemp -d)"; KC="$HOME/Library/Keychains/arclab.keychain-db"; PW=lab
 CLAUDE="Lab Claude-credentials"; OWN="lab.arcmeter"; U="$USER"
 h() { printf '\n===== %s\n' "$*"; }
 t() { perl -e 'alarm shift; exec @ARGV' "$@"; }
@@ -31,7 +31,7 @@ h "6. Claude Code rotates token; build A (still granted app) reads again"; claud
 h "7. /usr/bin/security after rotation"; t 10 security find-generic-password -a "$U" -s "$CLAUDE" -w
 h "8. Own item: A adds, restart read, B read/modify/delete/add"
 "$A" add "$OWN" session v1; "$A" acl "$OWN" session; "$A" read "$OWN" session; "$A" modify "$OWN" session v2; "$A" read "$OWN" session
-"$B" read "$OWN" session; "$B" modify "$OWN" session v3; "$B" delete "$OWN" session; "$B" add "$OWN" session v4; "$B" read "$OWN" session; "$B" acl "$OWN" session
+"$B" read "$OWN" session; "$B" modify "$OWN" session v3; echo "after B modify:"; "$B" acl "$OWN" session; "$B" read "$OWN" session; "$A" read "$OWN" session; "$B" delete "$OWN" session; "$B" add "$OWN" session v4; "$B" read "$OWN" session; "$B" acl "$OWN" session
 h "9. Item without apple-tool: (Claude Desktop style teamid partition)"
 security set-generic-password-partition-list -a "$U" -s "$CLAUDE" -S "teamid:Q6L2SF6YDW" -k $PW "$KC" >/dev/null; "$A" acl "$CLAUDE" "$U"
 echo "security read with 8s limit:"; t 8 security find-generic-password -a "$U" -s "$CLAUDE" -w & sleep 5; screencapture -x "$W/prompt.png"; wait $!; echo "rc=$?"
@@ -40,7 +40,7 @@ h "10. Self-signed certificate: stable requirement, but what partition?"
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=ArcMeter Lab" -keyout "$W/k.pem" -out "$W/c.pem" -addext "keyUsage=critical,digitalSignature" -addext "extendedKeyUsage=critical,codeSigning" 2>/dev/null
 openssl pkcs12 -export -legacy -inkey "$W/k.pem" -in "$W/c.pem" -out "$W/i.p12" -passout pass:x 2>/dev/null || openssl pkcs12 -export -inkey "$W/k.pem" -in "$W/c.pem" -out "$W/i.p12" -passout pass:x
 security import "$W/i.p12" -k "$KC" -P x -T /usr/bin/codesign; security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k $PW "$KC" >/dev/null
-for b in A B; do t 20 codesign -f -s "ArcMeter Lab" --keychain "$KC" -o runtime -i com.arctechone.arcmeter.lab "$W/$b/arcprobe"; codesign -d -r- "$W/$b/arcprobe" 2>&1 | grep designated; done
+for b in A B; do t 20 codesign -f -s "ArcMeter Lab" -o runtime -i com.arctechone.arcmeter.lab "$W/$b/arcprobe"; codesign -d -r- "$W/$b/arcprobe" 2>&1 | grep designated; done
 "$A" delete "$OWN" session; "$A" add "$OWN" session s1; "$A" acl "$OWN" session; echo "restart:"; "$A" read "$OWN" session; echo "upgrade:"; "$B" read "$OWN" session
 h "securityd log"; log show --last 3m --style compact --predicate 'process == "securityd" AND category == "integrity"' 2>/dev/null | tail -40 | cut -c1-400
 security default-keychain -d user -s "$HOME/Library/Keychains/login.keychain-db"; security delete-keychain "$KC"
