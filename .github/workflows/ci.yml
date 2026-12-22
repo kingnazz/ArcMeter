@@ -30,7 +30,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, macos-15]
+        # Keychain behavior belongs to the OS, so cover both macOS versions GitHub offers.
+        os: [windows-2025, macos-15, macos-26]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -49,3 +50,9 @@ jobs:
       - run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
       - run: pnpm --filter @arcmeter/desktop tauri build --no-bundle
+      - name: Keychain access survives restarts, token rotations and updates
+        if: runner.os == 'macOS'
+        run: scripts/test-macos-keychain.sh
+      - name: The built app never raises a Keychain dialog on its own
+        if: runner.os == 'macOS'
+        run: scripts/test-macos-app-keychain.sh apps/desktop/src-tauri/target/release/arcmeter

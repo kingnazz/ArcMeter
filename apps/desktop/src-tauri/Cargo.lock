@@ -80,9 +80,10 @@ dependencies = [
 
 [[package]]
 name = "arcmeter"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "chrono",
+ "core-foundation",
  "directories",
  "hex",
  "keyring",
@@ -90,6 +91,8 @@ dependencies = [
  "objc2-app-kit",
  "reqwest",
  "rusqlite",
+ "security-framework",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "sha2",

@@ -140,12 +140,17 @@ export async function getActivityTrackingStatus(): Promise<ActivityTrackingStatu
 }
 
 export async function getAuthStatus(): Promise<AuthStatus> {
-  if (!isTauri()) return { configured: false, signedIn: false, email: null, expiresAt: null };
+  if (!isTauri()) return { configured: false, signedIn: false, approvalRequired: false, email: null, expiresAt: null };
   return invoke<AuthStatus>("auth_status");
 }
 
 export async function signIn(email: string, password: string): Promise<AuthStatus> {
   return invoke<AuthStatus>("auth_sign_in", { email, password });
+}
+
+/** May show a macOS Keychain dialog, so call it only from a user action. */
+export async function requestAuthAccess(): Promise<AuthStatus> {
+  return invoke<AuthStatus>("auth_request_access");
 }
 
 export async function signOut(): Promise<AuthStatus> {

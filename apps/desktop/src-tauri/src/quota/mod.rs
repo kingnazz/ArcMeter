@@ -5,6 +5,7 @@ pub mod grok;
 pub use analytics::QuotaWindowAnalysis;
 
 use crate::db::Database;
+use crate::keychain::Interaction;
 use chrono::{DateTime, TimeDelta, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -248,7 +249,13 @@ fn set_provider_enabled(
     Ok(())
 }
 
-pub async fn refresh_claude(database: &Database, runtime: &QuotaRuntime) -> ProviderQuotaState {
+/// `interaction` says whether macOS may ask for Keychain access: only when the user just
+/// requested a refresh, never from background polling.
+pub async fn refresh_claude(
+    database: &Database,
+    runtime: &QuotaRuntime,
+    interaction: Interaction,
+) -> ProviderQuotaState {
     if !is_enabled(database) {
         return load_state(database).unwrap_or_else(|_| empty_state(false));
     }
@@ -259,7 +266,11 @@ pub async fn refresh_claude(database: &Database, runtime: &QuotaRuntime) -> Prov
         return load_state(database).unwrap_or_else(|_| empty_state(true));
     };
     let attempted_at = Utc::now();
-    let credential = match claude::discover_credential() {
+    // Reading may run a helper or wait on a dialog, so keep it off the async workers.
+    let credential = tokio::task::spawn_blocking(move || claude::discover_credential(interaction))
+        .await
+        .unwrap_or(Err(claude::CredentialError::Unavailable));
+    let credential = match credential {
         Ok(value) => value,
         Err(error) => {
             let health = match error {
@@ -269,14 +280,7 @@ pub async fn refresh_claude(database: &Database, runtime: &QuotaRuntime) -> Prov
                 claude::CredentialError::PermissionDenied => QuotaHealth::PermissionDenied,
                 claude::CredentialError::Expired => QuotaHealth::ExpiredLogin,
             };
-            let retry_after = (health == QuotaHealth::PermissionDenied).then_some(3_600);
-            let _ = record_provider_failure(
-                database,
-                Provider::Claude,
-                health,
-                attempted_at,
-                retry_after,
-            );
+            let _ = record_provider_failure(database, Provider::Claude, health, attempted_at, None);
             return load_state(database).unwrap_or_else(|_| empty_state(true));
         }
     };
@@ -605,6 +609,9 @@ fn status_message(provider: Provider, status: QuotaHealth) -> &'static str {
         (Provider::Claude, QuotaHealth::CredentialUnavailable) => {
             "Claude Code sign-in not found. Open Claude Code to sign in."
         }
+        (Provider::Claude, QuotaHealth::PermissionDenied) if cfg!(target_os = "macos") => {
+            "macOS needs your permission to read the Claude Code sign-in. Choose Refresh now to allow it."
+        }
         (Provider::Claude, QuotaHealth::PermissionDenied) => {
             "Claude Code credentials could not be read. Check local credential permissions."
         }
@@ -649,16 +656,23 @@ fn status_message(provider: Provider, status: QuotaHealth) -> &'static str {
 }
 
 fn cooldown_active(database: &Database, provider: Provider) -> crate::db::Result<bool> {
-    let retry_at = Connection::open(database.path())?
+    let Some((status, retry_at)) = Connection::open(database.path())?
         .query_row(
-            "SELECT retry_at FROM provider_quota_refresh_state WHERE provider = ?1",
+            "SELECT status, retry_at FROM provider_quota_refresh_state WHERE provider = ?1",
             [provider.key()],
-            |row| row.get::<_, Option<String>>(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
         )
         .optional()?
-        .flatten()
-        .and_then(|value| parse_optional_datetime(Some(value)));
-    Ok(retry_at.is_some_and(|value| value > Utc::now()))
+    else {
+        return Ok(false);
+    };
+    // A Claude credential that could not be read locally involved no request to Anthropic
+    // and no dialog. Retry at the normal pace, and honor an explicit refresh at once.
+    if provider == Provider::Claude && QuotaHealth::parse(&status) == QuotaHealth::PermissionDenied
+    {
+        return Ok(false);
+    }
+    Ok(parse_optional_datetime(retry_at).is_some_and(|value| value > Utc::now()))
 }
 
 #[cfg(test)]
@@ -980,6 +994,26 @@ mod tests {
             period_starts_at: None,
             resets_at: Some(reset.parse().unwrap()),
         }]
+    }
+
+    #[test]
+    fn unreadable_claude_credential_does_not_block_the_next_refresh() {
+        let (_directory, database) = database();
+        let now = Utc::now();
+        record_failure(&database, QuotaHealth::PermissionDenied, now, Some(3_600)).unwrap();
+        assert!(!cooldown_active(&database, Provider::Claude).unwrap());
+        // Provider-imposed cooldowns still apply, whoever asks.
+        record_failure(&database, QuotaHealth::RateLimited, now, Some(3_600)).unwrap();
+        assert!(cooldown_active(&database, Provider::Claude).unwrap());
+        record_provider_failure(
+            &database,
+            Provider::Grok,
+            QuotaHealth::PermissionDenied,
+            now,
+            Some(3_600),
+        )
+        .unwrap();
+        assert!(cooldown_active(&database, Provider::Grok).unwrap());
     }
 
     #[test]

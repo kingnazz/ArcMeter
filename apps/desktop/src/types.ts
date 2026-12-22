@@ -169,6 +169,8 @@ export interface ScanReport {
 export interface AuthStatus {
   configured: boolean;
   signedIn: boolean;
+  /** A sign-in is saved, but the operating system must ask the user before it can be read. */
+  approvalRequired: boolean;
   email: string | null;
   expiresAt: string | null;
 }

@@ -11,8 +11,8 @@ vi.mock("@tauri-apps/plugin-autostart", () => ({
 }));
 vi.mock("./AppUpdater", () => ({ UpdateSettingRow: () => null }));
 
-const connected: AuthStatus = { configured: true, signedIn: true, email: "test@example.com", expiresAt: "2026-11-02T12:00:00Z" };
-const signedOut: AuthStatus = { configured: true, signedIn: false, email: null, expiresAt: null };
+const connected: AuthStatus = { configured: true, signedIn: true, approvalRequired: false, email: "test@example.com", expiresAt: "2026-11-02T12:00:00Z" };
+const signedOut: AuthStatus = { configured: true, signedIn: false, approvalRequired: false, email: null, expiresAt: null };
 
 let nativeStatus: AuthStatus;
 let syncFailure: unknown;
@@ -59,6 +59,43 @@ beforeEach(() => {
     }
     if (command === "auth_sign_in") { nativeStatus = connected; return Promise.resolve(connected); }
     return Promise.resolve(null);
+  });
+});
+
+describe("Settings Keychain approval", () => {
+  async function renderAwaitingApproval() {
+    const view = await renderSettings();
+    nativeStatus = { ...signedOut, approvalRequired: true };
+    view.rerender(<Settings {...view.props} data={{ ...view.props.data, generatedAt: "2026-11-02T00:01:00Z" }} />);
+    return screen.findByRole("button", { name: "Allow access" });
+  }
+  const requests = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === "auth_request_access").length;
+
+  it("asks macOS only after the user chooses to allow access, then reconnects", async () => {
+    const allow = await renderAwaitingApproval();
+    expect(screen.getByText(/Paused until you allow access/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sync now" })).toBeDisabled();
+    expect(requests()).toBe(0);
+    const original = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation((command, args, options) => {
+      if (command === "auth_request_access") { nativeStatus = connected; return Promise.resolve(connected); }
+      return original(command, args, options);
+    });
+    fireEvent.click(allow);
+    expect(await screen.findByText(/Connected as test@example.com/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Allow access" })).not.toBeInTheDocument();
+    expect(requests()).toBe(1);
+  });
+
+  it("keeps both ways forward available when the user declines", async () => {
+    const allow = await renderAwaitingApproval();
+    const original = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation((command, args, options) => command === "auth_request_access"
+      ? Promise.reject(new Error("declined")) : original(command, args, options));
+    fireEvent.click(allow);
+    expect(await screen.findByText(/Access was not allowed/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Allow access" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled();
   });
 });
 

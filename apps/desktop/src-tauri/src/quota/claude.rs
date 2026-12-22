@@ -1,4 +1,7 @@
 use super::{ExtraUsage, ProviderQuotaWindow, QuotaWindowKind};
+use crate::keychain::Interaction;
+#[cfg(target_os = "macos")]
+use crate::keychain::{self, KeychainError};
 use chrono::{DateTime, Utc};
 use reqwest::{Client, StatusCode, header::RETRY_AFTER};
 use serde_json::{Map, Value};
@@ -161,11 +164,14 @@ pub struct ParsedUsage {
     pub extra_usage: Option<ExtraUsage>,
 }
 
-pub fn discover_credential() -> Result<ClaudeCredential, CredentialError> {
+/// `interaction` only matters on macOS; credential files never prompt.
+pub fn discover_credential(
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] interaction: Interaction,
+) -> Result<ClaudeCredential, CredentialError> {
     let environment = CredentialEnvironment::current();
     #[cfg(target_os = "macos")]
     {
-        match read_macos_keychain(&environment) {
+        match read_macos_keychain(&environment, interaction) {
             Ok(credential) => return Ok(credential),
             Err(CredentialError::Unavailable) => {}
             Err(error) => return Err(error),
@@ -203,27 +209,26 @@ fn map_io_error(error: std::io::Error) -> CredentialError {
 #[cfg(target_os = "macos")]
 fn read_macos_keychain(
     environment: &CredentialEnvironment,
+    interaction: Interaction,
 ) -> Result<ClaudeCredential, CredentialError> {
     let username = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .map_err(|_| CredentialError::Unavailable)?;
     read_first_available(&environment.keychain_services(), |service| {
-        let entry = keyring::Entry::new(service, &username).map_err(map_keyring_error)?;
-        let mut payload = entry.get_password().map_err(map_keyring_error)?;
-        let credential = parse_credential(&payload, CredentialSource::MacOsKeychain);
-        payload.zeroize();
-        credential
+        let payload =
+            keychain::read_shared(service, &username, interaction).map_err(map_keychain_error)?;
+        let payload = std::str::from_utf8(&payload).map_err(|_| CredentialError::Invalid)?;
+        parse_credential(payload, CredentialSource::MacOsKeychain)
     })
 }
 
 #[cfg(target_os = "macos")]
-fn map_keyring_error(error: keyring::Error) -> CredentialError {
+fn map_keychain_error(error: KeychainError) -> CredentialError {
     match error {
-        keyring::Error::NoEntry => CredentialError::Unavailable,
-        keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_) => {
+        KeychainError::NotFound => CredentialError::Unavailable,
+        KeychainError::ApprovalRequired | KeychainError::Other(_) => {
             CredentialError::PermissionDenied
         }
-        _ => CredentialError::Invalid,
     }
 }
 

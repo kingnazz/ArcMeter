@@ -4,7 +4,7 @@ import { Activity as ActivityIcon, Check, CloudOff, Copy, Gauge, Globe2, HardDri
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ActivityTrackingStatus, AuthStatus, DashboardSnapshot, Device, ProviderQuotaState, Subscription } from "../types";
 import { formatMinutes, formatRelativeTime, formatTokens, formatUsdCents, formatUsdTicks, providerLabel } from "../lib/format";
-import { getActivityTrackingStatus, getAuthStatus, getSetting, SessionExpiredError, setSetting, signIn, signOut } from "../lib/api";
+import { getActivityTrackingStatus, getAuthStatus, getSetting, requestAuthAccess, SessionExpiredError, setSetting, signIn, signOut } from "../lib/api";
 import { ProviderMark } from "./ProviderMark";
 import { UpdateSettingRow } from "./AppUpdater";
 import { SegmentedControl } from "./Primitives";
@@ -35,7 +35,7 @@ export function Settings({ initialSection = "general", data, claudeQuota, grokQu
   const [autostart, setAutostart] = useState(false);
   const [closeToTray, setCloseToTray] = useState(true);
   const [message, setMessage] = useState<{ kind: "success" | "error"; text: string } | null>(null);
-  const [auth, setAuth] = useState<AuthStatus>({ configured: false, signedIn: false, email: null, expiresAt: null });
+  const [auth, setAuth] = useState<AuthStatus>({ configured: false, signedIn: false, approvalRequired: false, email: null, expiresAt: null });
   const [syncing, setSyncing] = useState(false);
   const [activityStatus, setActivityStatus] = useState<ActivityTrackingStatus | null>(null);
   const [quotaBusy, setQuotaBusy] = useState(false);
@@ -110,7 +110,7 @@ export function Settings({ initialSection = "general", data, claudeQuota, grokQu
         // Drop the rejected identity immediately, including when the status IPC
         // call fails. Invalidate any older in-flight status read as well.
         ++authRequest.current.version;
-        setAuth((current) => ({ ...current, signedIn: false, email: null, expiresAt: null }));
+        setAuth((current) => ({ ...current, signedIn: false, approvalRequired: false, email: null, expiresAt: null }));
       }
       setMessage({ kind: "error", text: reason instanceof Error ? reason.message : String(reason) });
       await refreshAuth().catch(() => { /* Keep the known signed-out state if IPC is unavailable. */ });
@@ -352,7 +352,7 @@ export function Settings({ initialSection = "general", data, claudeQuota, grokQu
       </section>
       <section className="settings-section" hidden={section !== "sync"}><SettingsHeading title="Synchronization" description="Combine normalized metadata across your devices." /><div className="settings-panel">          <div className="setting-row">
             <span className="setting-row-icon"><CloudOff /></span>
-            <div><strong>Cross-device sync</strong><p>{auth.signedIn ? `Connected as ${auth.email ?? "ArcMeter user"}. Sync sends normalized metadata only.` : "Sign in to combine this computer with your other ArcMeter devices."}</p></div>
+            <div><strong>Cross-device sync</strong><p>{auth.signedIn ? `Connected as ${auth.email ?? "ArcMeter user"}. Sync sends normalized metadata only.` : auth.approvalRequired ? "Paused until you allow access to your saved sign-in above." : "Sign in to combine this computer with your other ArcMeter devices."}</p></div>
             <button type="button" className="secondary-button" disabled={!auth.signedIn || syncing} onClick={() => void syncCloud()}><RefreshCw className={syncing ? "spin" : ""} />{syncing ? "Syncing" : "Sync now"}</button>
           </div>
 </div></section>
@@ -383,6 +383,14 @@ function AccountPanel({ auth, onChange }: { auth: AuthStatus; onChange: (status:
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally { setBusy(false); }
   }
+  async function allowAccess() {
+    setBusy(true); setError(null);
+    try {
+      onChange(await requestAuthAccess());
+    } catch {
+      setError("Access was not allowed. Try again, or sign in below to replace the saved sign-in.");
+    } finally { setBusy(false); }
+  }
   if (!auth.configured) {
     return (
       <div className="settings-panel account-panel">
@@ -402,6 +410,14 @@ function AccountPanel({ auth, onChange }: { auth: AuthStatus; onChange: (status:
     );
   }
   return (
+    <>
+    {auth.approvalRequired ? (
+      <div className="settings-panel account-panel">
+        <div className="settings-icon"><ShieldCheck /></div>
+        <div><strong>Allow access to your saved sign-in</strong><p>macOS protects the sign-in saved by another build of ArcMeter. Allow it once to resume cloud sync, or sign in again below.</p></div>
+        <button type="button" className="secondary-button" disabled={busy} onClick={() => void allowAccess()}>Allow access</button>
+      </div>
+    ) : null}
     <form className="settings-panel account-panel auth-form" onSubmit={(event) => void submit(event)}>
       <div className="settings-icon"><ShieldCheck /></div>
       <div className="auth-fields">
@@ -411,6 +427,7 @@ function AccountPanel({ auth, onChange }: { auth: AuthStatus; onChange: (status:
       </div>
       <button type="submit" className="secondary-button" disabled={busy}>{busy ? "Signing in" : "Sign in"}</button>
     </form>
+    </>
   );
 }
 
