@@ -35,14 +35,46 @@ claude_code_writes() { # service, account, secret
     "$(printf '%s' "$3" | xxd -p | tr -d '\n')" | security -i
 }
 
-mark_log() { sleep 1; log_start="$(date '+%Y-%m-%d %H:%M:%S')"; }
+# The log's clock can differ from `date` by a fraction of a second, which once hid a dialog
+# raised right after this call. The pause and the margin tolerate two seconds either way.
+mark_log() { sleep 4; log_start="$(date -v-2S '+%Y-%m-%d %H:%M:%S')"; }
 
-# Dialogs macOS decided to show since mark_log, as recorded by securityd itself.
+# Dialogs macOS showed since mark_log, as recorded by securityd. Each line names the program
+# that caused the dialog and its process ID.
 dialogs() {
-  sleep 1
   log show --start "$log_start" --style compact --predicate \
-    'process == "securityd" AND (eventMessage CONTAINS "asking user" OR eventMessage CONTAINS "displaying keychain prompt")' \
-    2>/dev/null | grep -E 'asking user|displaying keychain prompt' || true
+    'process == "securityd" AND eventMessage CONTAINS "displaying keychain prompt"' \
+    2>/dev/null | grep -F 'displaying keychain prompt' || true
+}
+
+# Reads an item that not even /usr/bin/security may use, then abandons the dialog.
+raise_dialog() {
+  local item="ArcMeter Test Control"
+  if ! security find-generic-password -a control -s "$item" >/dev/null 2>&1; then
+    security add-generic-password -a control -s "$item" -w control -T /usr/bin/security
+    security set-generic-password-partition-list -a control -s "$item" -S "teamid:Q6L2SF6YDW" \
+      -k "$test_password" "$test_keychain" >/dev/null
+  fi
+  perl -e 'alarm 3; exec @ARGV' security find-generic-password -a control -s "$item" -w \
+    >/dev/null 2>&1 &
+  control_pid=$!
+  wait "$control_pid" 2>/dev/null || true
+}
+
+# Checks that nothing since mark_log raised a dialog. To prove that the log would show one,
+# raises a dialog on purpose, waits for that very one, and accepts no other.
+expect_no_dialogs() { # description
+  local control shown=""
+  raise_dialog
+  control="/usr/bin/security($control_pid)"
+  for ((attempt = 0; attempt < 10; attempt++)); do
+    shown="$(dialogs)"
+    [[ "$shown" == *"$control"* ]] && break
+    sleep 1
+  done
+  expect "control: a deliberate dialog is detected" "yes" \
+    "$([[ "$shown" == *"$control"* ]] && echo yes || echo no)"
+  expect "$1" "" "$(grep -vF "$control" <<<"$shown" || true)"
 }
 
 expect() { # description, expected, actual

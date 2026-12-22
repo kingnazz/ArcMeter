@@ -104,10 +104,5 @@ expect "Claude Code sign-in" "approval-required" "$(run v1 read-shared "$claude"
 expect "own sign-in" "approval-required" "$(run v1 store "$own" session locked)"
 security unlock-keychain -p "$test_password" "$test_keychain"
 
-expect "no macOS dialog was requested by any step above" "" "$(dialogs)"
-
-echo "--- Control: the dialog detector works"
-mark_log
-perl -e 'alarm 3; exec @ARGV' security find-generic-password -a "$user" -s "$claude" -w >/dev/null 2>&1 || true
-expect "a real prompt is detected" "yes" "$([[ -n "$(dialogs)" ]] && echo yes || echo no)"
+expect_no_dialogs "no macOS dialog was requested by any step above"
 finish

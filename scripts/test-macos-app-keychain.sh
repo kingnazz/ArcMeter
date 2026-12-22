@@ -101,7 +101,7 @@ expect "after Claude Code rotated its token" "credential read" "$(quota_outcome)
 # The dashboard also checks the saved cloud sign-in on load, which this build may not read.
 sleep 3
 expect "the app is still running" "yes" "$(kill -0 "$app_pid" 2>/dev/null && echo yes || echo no)"
-expect "no macOS dialog was requested" "" "$(dialogs)"
+expect_no_dialogs "no macOS dialog was requested"
 expect "the saved cloud sign-in was left alone" "present" \
   "$(security find-generic-password -s com.arctechone.arcmeter -a supabase-session >/dev/null 2>&1 && echo present)"
 if ((failures > 0)); then tail -20 "$work/app.log" >&2; fi
