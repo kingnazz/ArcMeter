@@ -1,0 +1,23 @@
+name: Keychain lab (temporary)
+on:
+  push:
+    branches: ["vlyntro/friendly-galileo-cmcjzk"]
+permissions:
+  contents: read
+jobs:
+  lab:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: LAB_OUT="$RUNNER_TEMP" scripts/keychain-lab/lab.sh 2>&1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: prompt-${{ matrix.os }}
+          path: ${{ runner.temp }}/prompt.png
+          if-no-files-found: ignore
