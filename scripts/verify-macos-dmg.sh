@@ -92,6 +92,12 @@ else
     echo "designated requirement is pinned to a cdhash; it would change with every build" >&2
     exit 65
   fi
+  # ArcMeter needs none; an unexpected entitlement (such as get-task-allow) weakens the hardened runtime.
+  entitlements="$(codesign -d --entitlements - --xml "$app_path" 2>/dev/null)"
+  if grep -q '<key>' <<<"$entitlements"; then
+    echo "unexpected entitlements: $entitlements" >&2
+    exit 65
+  fi
   xcrun stapler validate "$app_path"
   assessment="$(spctl --assess --type execute --verbose=4 "$app_path" 2>&1)"
   echo "$assessment"

@@ -2,8 +2,15 @@ name: Release ArcMeter
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "candidate: signed, notarized and tested installers as run artifacts only. draft-release: also creates the version tag and a draft GitHub release."
+        type: choice
+        options: [candidate, draft-release]
+        default: candidate
 
 permissions:
+  # Only draft-release mode writes: it creates the tag and the draft release.
   contents: write
 
 concurrency:
@@ -45,6 +52,17 @@ jobs:
         with:
           targets: ${{ matrix.rustTargets }}
       - run: pnpm install --frozen-lockfile
+      - name: Refuse to replace a published release
+        if: inputs.mode == 'draft-release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
+          if [[ "$(gh release view "v$version" --json isDraft --jq .isDraft 2>/dev/null)" == false ]]; then
+            echo "::error::v$version is already published. Bump the version first."
+            exit 1
+          fi
       - name: Require release credentials
         shell: pwsh
         env:
@@ -108,8 +126,9 @@ jobs:
         with:
           projectPath: apps/desktop
           tauriScript: pnpm tauri
-          tagName: v__VERSION__
-          releaseName: ArcMeter v__VERSION__
+          # Without a tag or release name the action only builds and uploads nothing.
+          tagName: ${{ inputs.mode == 'draft-release' && 'v__VERSION__' || '' }}
+          releaseName: ${{ inputs.mode == 'draft-release' && 'ArcMeter v__VERSION__' || '' }}
           releaseBody: Windows installer and Apple Developer ID signed and notarized macOS installers, plus the signed ArcMeter updater manifest.
           releaseDraft: true
           prerelease: false
@@ -129,3 +148,35 @@ jobs:
             exit 1
           fi
           scripts/verify-macos-dmg.sh "${dmgs[0]}" "${{ matrix.macArch }}" developer-id "$ARCMETER_APPLE_TEAM_ID"
+      - name: Keychain access survives restarts, token rotations and Developer ID updates
+        if: matrix.macArch == 'arm64'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: scripts/test-macos-keychain.sh developer-id
+      - name: Updating the published app to this one stops its Keychain dialogs
+        if: matrix.macArch == 'arm64'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mount="$RUNNER_TEMP/dmg"; apps="$RUNNER_TEMP/apps"; mkdir -p "$mount" "$apps/old" "$apps/new"
+          # The last ad-hoc signed release, which shows the original problem.
+          gh release download v0.5.1 --pattern '*_aarch64.dmg' --dir "$apps"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$apps"/*_aarch64.dmg >/dev/null
+          cp -R "$mount/ArcMeter.app" "$apps/old/"; hdiutil detach "$mount" >/dev/null
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" \
+            apps/desktop/src-tauri/target/${{ matrix.rustTargets }}/release/bundle/dmg/*.dmg >/dev/null
+          cp -R "$mount/ArcMeter.app" "$apps/new/"; hdiutil detach "$mount" >/dev/null
+          scripts/test-macos-app-keychain.sh "$apps/new/ArcMeter.app" "$apps/old/ArcMeter.app"
+      - uses: actions/upload-artifact@v4
+        if: inputs.mode == 'candidate'
+        with:
+          name: ArcMeter-candidate-${{ matrix.macArch || 'windows-x64' }}
+          if-no-files-found: error
+          path: |
+            apps/desktop/src-tauri/target/**/release/bundle/dmg/*.dmg
+            apps/desktop/src-tauri/target/**/release/bundle/macos/*.app.tar.gz
+            apps/desktop/src-tauri/target/**/release/bundle/macos/*.app.tar.gz.sig
+            apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe
+            apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe.sig

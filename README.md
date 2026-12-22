@@ -19,7 +19,7 @@ usage remains unavailable; loaded state never implies token usage. See
 - Vite `8.2.2`
 - SQLite through bundled `rusqlite 0.40.2`
 - Supabase Auth, Postgres, and Row Level Security
-- Native Windows Credential Manager / macOS Keychain through `keyring 4.1.6`
+- Native Windows Credential Manager through `keyring 4.1.6`; macOS Keychain through `security-framework 3.7.0`
 
 All JavaScript package versions are exact-pinned and both `pnpm-lock.yaml` and `Cargo.lock` are committed.
 
@@ -79,7 +79,7 @@ pnpm tauri build --target aarch64-apple-darwin --bundles dmg
 pnpm tauri build --target x86_64-apple-darwin --bundles dmg
 ```
 
-Released macOS installers are signed with an Apple Developer ID Application certificate, use the hardened runtime, and are notarized and stapled by the **Release ArcMeter** workflow, so they open without Gatekeeper overrides. A stable Developer ID identity also stops macOS from asking again for Keychain access after every update. Local builds stay ad-hoc signed unless you export `APPLE_SIGNING_IDENTITY`. Verify the final DMG and its enclosed app with `scripts/verify-macos-dmg.sh`; see [docs/MAC_INSTALL.md](docs/MAC_INSTALL.md) for checksums, signing setup and first-launch steps.
+Released macOS installers are signed with an Apple Developer ID Application certificate, use the hardened runtime, and are notarized and stapled by the **Release ArcMeter** workflow, so they open without Gatekeeper overrides. A stable Developer ID identity also keeps ArcMeter's own saved sign-in readable across updates, and background work never raises a Keychain dialog; see [Keychain access](docs/MAC_INSTALL.md#keychain-access). Local builds stay ad-hoc signed unless you export `APPLE_SIGNING_IDENTITY`. Verify the final DMG and its enclosed app with `scripts/verify-macos-dmg.sh`; see [docs/MAC_INSTALL.md](docs/MAC_INSTALL.md) for checksums, signing setup and first-launch steps.
 
 The renderer has a browser-safe empty state for visual development, but it never supplies fake production analytics. Real data is available through Tauri commands only.
 

@@ -71,7 +71,7 @@ The default outputs are:
 - `apps/desktop/src-tauri/target/<target>/release/bundle/macos/ArcMeter.app`
 - `apps/desktop/src-tauri/target/<target>/release/bundle/dmg/ArcMeter_<version>_<arch>.dmg`
 
-A local build uses the complete ad-hoc signature from `tauri.conf.json` (`signingIdentity: "-"`). Ad-hoc signing seals the app resources but does not establish a trusted publisher identity, so a normally configured Mac requires Gatekeeper approval on first launch. Its designated requirement is the build's own code hash, so every rebuild is a different app to the Keychain and macOS asks again before ArcMeter can read its saved session or the Claude Code credentials used for quota display.
+A local build uses the complete ad-hoc signature from `tauri.conf.json` (`signingIdentity: "-"`). Ad-hoc signing seals the app resources but does not establish a trusted publisher identity, so a normally configured Mac requires Gatekeeper approval on first launch. Its designated requirement is the build's own code hash, so every rebuild is a different app to the Keychain and needs approval again before it can read a cloud sign-in saved by an earlier build.
 
 To sign a local build with your Developer ID instead, install the certificate in your login keychain and export its full name before building:
 
@@ -97,7 +97,7 @@ For a released installer, add the signing mode and the expected Apple team ID:
 scripts/verify-macos-dmg.sh path/to/ArcMeter_<version>_aarch64.dmg arm64 developer-id TEAMID1234
 ```
 
-The verifier runs `hdiutil verify`, mounts the DMG read-only, requires `codesign --verify --deep --strict --verbose=4` to pass on its `ArcMeter.app`, checks the enclosed executable with `file` and `lipo`, and prints the DMG SHA-256. A linker-generated signature on only the executable is insufficient. In the default `adhoc` mode it requires an ad-hoc signature. In `developer-id` mode it requires a `Developer ID Application` authority with the expected team ID, the hardened runtime, a designated requirement that is not pinned to one build's code hash, a stapled notarization ticket, and a Gatekeeper assessment of `Notarized Developer ID`.
+The verifier runs `hdiutil verify`, mounts the DMG read-only, requires `codesign --verify --deep --strict --verbose=4` to pass on its `ArcMeter.app`, checks the enclosed executable with `file` and `lipo`, and prints the DMG SHA-256. A linker-generated signature on only the executable is insufficient. In the default `adhoc` mode it requires an ad-hoc signature. In `developer-id` mode it requires a `Developer ID Application` authority with the expected team ID, the hardened runtime, a designated requirement that is not pinned to one build's code hash, no entitlements (ArcMeter needs none), a stapled notarization ticket, and a Gatekeeper assessment of `Notarized Developer ID`.
 
 Tauri updater signing is independent of Apple bundle signing. `TAURI_SIGNING_PRIVATE_KEY` signs updater metadata and must not be presented as an Apple signing identity.
 
@@ -119,11 +119,31 @@ To create them:
 3. In **App Store Connect → Users and Access → Integrations → App Store Connect API**, create a team key with the **Developer** role. Note the issuer ID and key ID and download the `.p8`; Apple only offers that download once.
 4. Add the six values as repository secrets, then delete the local `.p12` and `.p8` copies or move them into the organization's credential vault.
 
-The workflow writes the `.p8` to the runner's temporary directory for notarization only, and the Tauri bundler imports the certificate into a temporary keychain that is discarded with the runner.
+The workflow writes the `.p8` to the runner's temporary directory for notarization only, and the Tauri bundler imports the certificate into a temporary keychain that is discarded with the runner. Tauri notarizes and staples `ArcMeter.app`, not the DMG around it; Gatekeeper checks the app.
 
-### Keychain prompts after the switch
+## Keychain access
 
-macOS ties each Keychain item's access list to the app's designated requirement. An ad-hoc app's requirement is its code hash, so the first Developer ID signed ArcMeter is a new app to the Keychain and macOS asks once more for ArcMeter's saved session and, if the Claude quota display is enabled, for the `Claude Code-credentials` item. Choose **Always Allow**. Later Developer ID releases keep the same requirement (team ID and bundle identifier), so updates no longer ask. Remove stale ad-hoc entries from the item's **Access Control** tab in Keychain Access if you want a clean list.
+ArcMeter uses two Keychain items, and macOS protects them differently.
+
+| Item | Written by | How ArcMeter reads it |
+| --- | --- | --- |
+| `com.arctechone.arcmeter` (cloud sign-in) | ArcMeter | Directly |
+| `Claude Code-credentials` (only with Claude live limits on) | Claude Code | Through `/usr/bin/security`, like Claude Code itself |
+
+An item admits a caller only when two lists agree: the visible **Always allow access by these applications** list, and a hidden partition list that Keychain Access does not show. macOS derives an app's partition from its code signature: the team ID for a Developer ID build, or the code hash of that one build for an ad-hoc or self-signed one. Whenever an item's data is rewritten, macOS resets its partition list to the writer's.
+
+- **Claude Code's item.** Claude Code rewrites it through `/usr/bin/security` on every token rotation, so an "Always Allow" given to any other app stops working within hours, even though the app still appears in the visible list. Signing ArcMeter differently does not change that. ArcMeter reads the item through the same Apple tool, which the item always trusts, and checks the access lists first so that the tool itself cannot prompt.
+- **ArcMeter's own item.** A Developer ID build keeps access across restarts and updates. An ad-hoc build loses it with every rebuild.
+
+Startup, timed and resume work never shows a Keychain dialog. If macOS will not admit ArcMeter, the app says so and waits for you: **Allow access** or a new sign-in under **Settings → Sync & account** for cloud sync, and **Refresh now** for Claude limits.
+
+### Moving from an ad-hoc build
+
+The first Developer ID signed ArcMeter cannot read a cloud sign-in that an ad-hoc build saved. Cloud sync pauses, and ArcMeter shows a **Cloud sync is paused** notice. Choose **Allow access** and approve the macOS dialog, or sign in again. ArcMeter then saves the sign-in under its own identity, and later Developer ID releases keep reading it. Claude limits need no approval.
+
+### Testing Keychain behaviour
+
+`scripts/test-macos-keychain.sh` and `scripts/test-macos-app-keychain.sh` check these rules on real macOS, including that no dialog was requested. CI runs both with ad-hoc builds. The release workflow repeats them with Developer ID builds and with an update from the published v0.5.1. They replace the default keychain while they run, so they refuse to start outside a disposable machine with `CI=true`.
 
 ## First launch of a trusted build
 
