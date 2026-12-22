@@ -23,6 +23,8 @@ Raw provider records remain in their provider-owned locations. ArcMeter does not
 
 Claude live limits are opt-in and use Claude Code's existing OAuth access token only for a direct, read-only request to Anthropic's experimental usage endpoint. ArcMeter reads the credential in the trusted Rust layer from the Claude Code credentials file or the macOS Keychain. It does not refresh, modify, delete, copy, or persist Claude credentials.
 
+On macOS, ArcMeter reads Claude Code's Keychain item by running Apple's `/usr/bin/security`, the program Claude Code uses to save it. The secret comes back over a private pipe and is never placed in command arguments, a file or a log. This gives ArcMeter no access that other programs running as the same user do not already have, because Claude Code's item trusts that tool. ArcMeter runs it only for the services Claude Code documents, only while Claude live limits are on, and never changes the item's access lists.
+
 The Claude access token is never stored in ArcMeter SQLite, synced to Supabase, returned to JavaScript, placed in React state, logged, emitted in diagnostics, included in crash or telemetry payloads, or sent to any third party. The raw credential document and raw usage response are parsed in memory and discarded. Only normalized quota readings may enter SQLite and sync.
 
 ## Threat model

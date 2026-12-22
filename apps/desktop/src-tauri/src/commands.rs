@@ -226,6 +226,13 @@ pub async fn auth_sign_in(email: String, password: String) -> Result<AuthStatus,
 }
 
 #[tauri::command]
+pub async fn auth_request_access() -> Result<AuthStatus, String> {
+    auth::request_access()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub async fn auth_sign_out() -> Result<AuthStatus, String> {
     auth::sign_out().await.map_err(|error| error.to_string())
 }
@@ -252,7 +259,12 @@ pub async fn set_claude_quota_enabled(
 ) -> Result<crate::quota::ProviderQuotaState, String> {
     crate::quota::set_enabled(&state.database, enabled).map_err(|error| error.to_string())?;
     if enabled {
-        Ok(crate::quota::refresh_claude(&state.database, &state.quota_runtime).await)
+        Ok(crate::quota::refresh_claude(
+            &state.database,
+            &state.quota_runtime,
+            crate::keychain::Interaction::Allowed,
+        )
+        .await)
     } else {
         crate::quota::load_state(&state.database).map_err(|error| error.to_string())
     }
@@ -262,7 +274,12 @@ pub async fn set_claude_quota_enabled(
 pub async fn refresh_claude_quota(
     state: State<'_, AppState>,
 ) -> Result<crate::quota::ProviderQuotaState, String> {
-    Ok(crate::quota::refresh_claude(&state.database, &state.quota_runtime).await)
+    Ok(crate::quota::refresh_claude(
+        &state.database,
+        &state.quota_runtime,
+        crate::keychain::Interaction::Allowed,
+    )
+    .await)
 }
 
 #[tauri::command]

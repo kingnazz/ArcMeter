@@ -20,6 +20,8 @@ Presence matters: an explicitly empty `CLAUDE_SECURESTORAGE_CONFIG_DIR` pins the
 
 On Windows and Linux, ArcMeter reads `<credential-store-dir>/.credentials.json` and retains its existing file and Unix permission checks. On macOS, the default Keychain service is `Claude Code-credentials`; a non-empty secure-storage or configuration directory selects `Claude Code-credentials-<sha256(directory)[:8]>`, using lowercase hexadecimal and the normalized directory string. ArcMeter uses the current local username as the Keychain account. It tries Claude Code's expected service first and, only when that service is absent, the one documented legacy counterpart (scoped or unscoped). It never enumerates Keychain entries.
 
+Claude Code saves this item through Apple's `/usr/bin/security`, on sign-in and on every token rotation, and each save resets the item's access to that tool. An "Always Allow" given to ArcMeter would therefore last only until the next rotation. ArcMeter instead reads the item through `/usr/bin/security` as well, after checking the item's access lists to confirm that no dialog will follow. If they do not admit the tool, background refreshes report that permission is needed, and only **Refresh now** or turning the setting on lets macOS ask. See [Keychain access](MAC_INSTALL.md#keychain-access).
+
 Credential discovery is read-only. ArcMeter never writes credentials, refreshes OAuth, changes file permissions or Keychain ACLs, or returns credential values to the renderer, logs, diagnostics, SQLite, or Supabase.
 
 ## Request identity

@@ -11,7 +11,7 @@ import { RangeSelector } from "./components/RangeSelector";
 import { Settings } from "./components/Settings";
 import { LocalModels } from "./components/LocalModels";
 import { AppUpdaterProvider, UpdateBanner } from "./components/AppUpdater";
-import { getActivityPage, getClaudeQuotaStatus, getDashboard, getGrokQuotaStatus, getSetting, refreshClaudeQuota, refreshGrokQuota, renameDevice, saveSubscription, scanNow, setClaudeQuotaEnabled, setDashboardVisibility, setGrokQuotaEnabled, syncCloudNow } from "./lib/api";
+import { getActivityPage, getAuthStatus, getClaudeQuotaStatus, getDashboard, getGrokQuotaStatus, getSetting, refreshClaudeQuota, refreshGrokQuota, renameDevice, saveSubscription, scanNow, setClaudeQuotaEnabled, setDashboardVisibility, setGrokQuotaEnabled, syncCloudNow } from "./lib/api";
 import { createHiddenRefreshGate } from "./lib/refresh";
 import { formatRelativeTime } from "./lib/format";
 import type { DashboardSnapshot, NavKey, ProviderQuotaState, RangeKey, Subscription } from "./types";
@@ -38,6 +38,13 @@ export default function App() {
   const [activityHasMore, setActivityHasMore] = useState(false);
   const [settingsSection, setSettingsSection] = useState("general");
   const [error, setError] = useState<string | null>(null);
+  const [syncPaused, setSyncPaused] = useState(false);
+  const generatedAt = data?.generatedAt;
+
+  useEffect(() => {
+    if (!isTauri() || !generatedAt) return;
+    void getAuthStatus().then((status) => setSyncPaused(status.approvalRequired)).catch(() => {});
+  }, [generatedAt, nav]);
 
   useEffect(() => {
     void getSetting("theme").then((theme) => { document.documentElement.dataset.theme = theme ?? "system"; }).catch(() => { document.documentElement.dataset.theme = "system"; });
@@ -210,6 +217,7 @@ export default function App() {
         </div>
 
         {nav !== "settings" ? <UpdateBanner onOpenSettings={() => setNav("settings")} /> : null}
+        {syncPaused && nav !== "settings" ? <div className="error-banner" role="status"><ShieldCheck /><div><strong>Cloud sync is paused</strong><span>macOS needs your permission, once, to use your saved ArcMeter sign-in.</span></div><button type="button" onClick={() => { setSettingsSection("sync"); setNav("settings"); }}>Review</button></div> : null}
         {error ? <div className="error-banner" role="alert"><WifiOff /><div><strong>{data ? "Showing last loaded telemetry" : "Unable to load your ledger"}</strong><span>{error}</span></div><button type="button" onClick={() => void load()}>Retry</button></div> : null}
 
         {loading && !data ? <LoadingState /> : data ? (

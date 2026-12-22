@@ -1,5 +1,6 @@
+#[cfg(target_os = "macos")]
+use crate::keychain::{self, Interaction, KeychainError};
 use chrono::{DateTime, Duration, Utc};
-use keyring::Entry;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +23,11 @@ pub enum AuthError {
     SessionExpired,
     #[error("Authentication service error: {0}")]
     Remote(String),
+    #[error(
+        "macOS needs your permission to use the saved ArcMeter sign-in. Allow access in Settings → Sync & account."
+    )]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ApprovalRequired,
     #[error("Secure credential storage error: {0}")]
     Credential(String),
     #[error("Stored session is invalid")]
@@ -74,6 +80,8 @@ pub struct StoredSession {
 pub struct AuthStatus {
     pub configured: bool,
     pub signed_in: bool,
+    /// A sign-in is saved, but the operating system must ask the user before it can be read.
+    pub approval_required: bool,
     pub email: Option<String>,
     pub expires_at: Option<DateTime<Utc>>,
 }
@@ -128,12 +136,23 @@ pub async fn sign_in(email: &str, password: &str) -> Result<AuthStatus, AuthErro
         user_id: token.user.id,
         email: token.user.email.unwrap_or_else(|| email.to_owned()),
     };
+    // Saving never prompts, so offer to unlock a locked keychain while the user is here.
+    #[cfg(target_os = "macos")]
+    tokio::task::block_in_place(keychain::unlock)
+        .map_err(|error| AuthError::Credential(error.to_string()))?;
     SESSIONS.save(&session)?;
     Ok(status())
 }
 
 pub async fn valid_session() -> Result<StoredSession, AuthError> {
     SESSIONS.valid_session(SupabaseConfig::load).await
+}
+
+/// Makes the saved sign-in readable, letting the operating system ask the user if it must.
+/// Call only in direct response to a user action.
+pub async fn request_access() -> Result<AuthStatus, AuthError> {
+    SESSIONS.request_access().await?;
+    Ok(status())
 }
 
 async fn refresh_session(
@@ -200,21 +219,70 @@ fn auth_client() -> Result<reqwest::Client, AuthError> {
         .map_err(|error| AuthError::Remote(error.to_string()))
 }
 
-fn entry() -> Result<Entry, AuthError> {
-    Entry::new(KEYRING_SERVICE, KEYRING_USER)
+#[cfg(not(target_os = "macos"))]
+fn entry() -> Result<keyring::Entry, AuthError> {
+    keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
         .map_err(|error| AuthError::Credential(error.to_string()))
 }
 
 // Production credentials have exactly one persistence boundary: the OS vault.
 // Tests inject an isolated in-memory store and never touch a user's credentials.
 trait SessionStore {
+    /// Never prompts: background sync and status checks run unattended.
     fn load(&self) -> Result<StoredSession, AuthError>;
+    /// May show an operating system dialog.
+    fn load_with_approval(&self) -> Result<StoredSession, AuthError> {
+        self.load()
+    }
     fn save(&self, session: &StoredSession) -> Result<(), AuthError>;
     fn delete(&self) -> Result<(), AuthError>;
 }
 
 struct NativeSessionStore;
 
+#[cfg(target_os = "macos")]
+impl NativeSessionStore {
+    fn read(interaction: Interaction) -> Result<StoredSession, AuthError> {
+        // A dialog may stay open for minutes; do not hold up other async work meanwhile.
+        let serialized = tokio::task::block_in_place(|| {
+            keychain::read(KEYRING_SERVICE, KEYRING_USER, interaction)
+        })
+        .map_err(|error| match error {
+            KeychainError::NotFound => AuthError::SessionExpired,
+            KeychainError::ApprovalRequired => AuthError::ApprovalRequired,
+            error => AuthError::Credential(error.to_string()),
+        })?;
+        serde_json::from_slice(&serialized).map_err(|_| AuthError::InvalidSession)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SessionStore for NativeSessionStore {
+    fn load(&self) -> Result<StoredSession, AuthError> {
+        Self::read(Interaction::Never)
+    }
+
+    fn load_with_approval(&self) -> Result<StoredSession, AuthError> {
+        Self::read(Interaction::Allowed)
+    }
+
+    fn save(&self, session: &StoredSession) -> Result<(), AuthError> {
+        let serialized = zeroize::Zeroizing::new(
+            serde_json::to_vec(session).map_err(|_| AuthError::InvalidSession)?,
+        );
+        tokio::task::block_in_place(|| keychain::store(KEYRING_SERVICE, KEYRING_USER, &serialized))
+            .map_err(|error| AuthError::Credential(error.to_string()))
+    }
+
+    fn delete(&self) -> Result<(), AuthError> {
+        match keychain::delete(KEYRING_SERVICE, KEYRING_USER) {
+            Ok(()) | Err(KeychainError::NotFound) => Ok(()),
+            Err(error) => Err(AuthError::Credential(error.to_string())),
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 impl SessionStore for NativeSessionStore {
     fn load(&self) -> Result<StoredSession, AuthError> {
         let serialized = entry()?.get_password().map_err(|error| match error {
@@ -259,17 +327,20 @@ impl<S: SessionStore> SessionManager<S> {
     }
 
     fn status(&self, configured: bool) -> AuthStatus {
-        let session = if configured && !self.rejected.load(Ordering::SeqCst) {
-            self.store
-                .load()
-                .ok()
-                .filter(|_| !self.rejected.load(Ordering::SeqCst))
-        } else {
-            None
-        };
+        let mut loaded = None;
+        if configured && !self.rejected.load(Ordering::SeqCst) {
+            let result = self.store.load();
+            // The session can be rejected while the credential store is being read.
+            if !self.rejected.load(Ordering::SeqCst) {
+                loaded = Some(result);
+            }
+        }
+        let approval_required = matches!(loaded, Some(Err(AuthError::ApprovalRequired)));
+        let session = loaded.and_then(Result::ok);
         AuthStatus {
             configured,
             signed_in: session.is_some(),
+            approval_required,
             email: session.as_ref().map(|value| value.email.clone()),
             expires_at: session.map(|value| value.expires_at),
         }
@@ -280,6 +351,22 @@ impl<S: SessionStore> SessionManager<S> {
         self.store.save(session)?;
         self.rejected.store(false, Ordering::SeqCst);
         Ok(())
+    }
+
+    async fn request_access(&self) -> Result<(), AuthError> {
+        let _guard = self.session_lock.lock().await;
+        if self.rejected.load(Ordering::SeqCst) {
+            return Err(AuthError::SessionExpired);
+        }
+        match self.store.load() {
+            Err(AuthError::ApprovalRequired) => {
+                let session = self.store.load_with_approval()?;
+                // "Allow" covers a single read and "Always Allow" one signature. Saving the
+                // session again makes this build the item's owner, so it need not ask twice.
+                self.save(&session)
+            }
+            result => result.map(|_| ()),
+        }
     }
 
     async fn valid_session(
@@ -323,7 +410,12 @@ mod tests {
         session: StdMutex<Option<StoredSession>>,
         deletes: AtomicUsize,
         saves: AtomicUsize,
+        prompts: AtomicUsize,
         fail_delete: bool,
+        // Models an item that another build owns: unreadable until the user approves, and
+        // readable again once this build has stored it.
+        foreign: AtomicBool,
+        user_approves: bool,
     }
 
     impl MemoryStore {
@@ -332,13 +424,19 @@ mod tests {
                 session: StdMutex::new(Some(session)),
                 deletes: AtomicUsize::new(0),
                 saves: AtomicUsize::new(0),
+                prompts: AtomicUsize::new(0),
                 fail_delete: false,
+                foreign: AtomicBool::new(false),
+                user_approves: true,
             }
         }
     }
 
     impl SessionStore for MemoryStore {
         fn load(&self) -> Result<StoredSession, AuthError> {
+            if self.foreign.load(Ordering::SeqCst) {
+                return Err(AuthError::ApprovalRequired);
+            }
             self.session
                 .lock()
                 .unwrap()
@@ -346,8 +444,17 @@ mod tests {
                 .ok_or(AuthError::SessionExpired)
         }
 
+        fn load_with_approval(&self) -> Result<StoredSession, AuthError> {
+            self.prompts.fetch_add(1, Ordering::SeqCst);
+            if !self.user_approves {
+                return Err(AuthError::ApprovalRequired);
+            }
+            Ok(self.session.lock().unwrap().clone().unwrap())
+        }
+
         fn save(&self, session: &StoredSession) -> Result<(), AuthError> {
             self.saves.fetch_add(1, Ordering::SeqCst);
+            self.foreign.store(false, Ordering::SeqCst);
             *self.session.lock().unwrap() = Some(session.clone());
             Ok(())
         }
@@ -359,6 +466,14 @@ mod tests {
             }
             *self.session.lock().unwrap() = None;
             Ok(())
+        }
+    }
+
+    fn foreign_store(user_approves: bool) -> MemoryStore {
+        MemoryStore {
+            foreign: AtomicBool::new(true),
+            user_approves,
+            ..MemoryStore::new(session(3600))
         }
     }
 
@@ -600,11 +715,57 @@ mod tests {
         assert_eq!(manager.store.deletes.load(Ordering::SeqCst), 1);
     }
 
+    #[tokio::test]
+    async fn background_work_never_prompts_for_an_item_owned_by_another_build() {
+        let manager = SessionManager::new(foreign_store(true));
+        for _ in 0..3 {
+            let status = manager.status(true);
+            assert!(!status.signed_in);
+            assert!(status.approval_required);
+            assert!(matches!(
+                manager
+                    .valid_session(|| panic!("an unreadable session cannot refresh"))
+                    .await,
+                Err(AuthError::ApprovalRequired)
+            ));
+        }
+        assert_eq!(manager.store.prompts.load(Ordering::SeqCst), 0);
+        // The saved session must survive until the user decides.
+        assert_eq!(manager.store.deletes.load(Ordering::SeqCst), 0);
+        assert!(manager.store.session.lock().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn one_approval_restores_the_session_for_good() {
+        let manager = SessionManager::new(foreign_store(true));
+        manager.request_access().await.unwrap();
+        for _ in 0..3 {
+            assert!(manager.status(true).signed_in);
+            assert!(!manager.status(true).approval_required);
+            manager.request_access().await.unwrap();
+        }
+        assert_eq!(manager.store.prompts.load(Ordering::SeqCst), 1);
+        assert_eq!(manager.store.saves.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn declining_approval_keeps_the_saved_session_and_allows_signing_in_again() {
+        let manager = SessionManager::new(foreign_store(false));
+        assert!(matches!(
+            manager.request_access().await,
+            Err(AuthError::ApprovalRequired)
+        ));
+        assert!(manager.status(true).approval_required);
+        assert_eq!(manager.store.deletes.load(Ordering::SeqCst), 0);
+        manager.save(&session(3600)).unwrap();
+        assert!(manager.status(true).signed_in);
+    }
+
     #[test]
     fn auth_status_serialization_never_exposes_tokens() {
         let manager = SessionManager::new(MemoryStore::new(session(3600)));
         let status = serde_json::to_value(manager.status(true)).unwrap();
-        assert_eq!(status.as_object().unwrap().len(), 4);
+        assert_eq!(status.as_object().unwrap().len(), 5);
         assert!(status.get("access_token").is_none());
         assert!(status.get("refresh_token").is_none());
     }

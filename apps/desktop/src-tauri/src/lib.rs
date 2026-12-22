@@ -10,6 +10,7 @@ mod commands;
 mod db;
 mod device;
 mod domain;
+mod keychain;
 mod lifecycle;
 mod local_models;
 mod pricing;
@@ -281,6 +282,7 @@ pub fn run() {
             commands::activity_tracking_status,
             commands::auth_status,
             commands::auth_sign_in,
+            commands::auth_request_access,
             commands::auth_sign_out,
             commands::sync_now,
             commands::claude_quota_status,
@@ -358,7 +360,13 @@ pub fn run() {
 #[cfg(not(test))]
 async fn refresh_quotas(app: &tauri::AppHandle, state: &AppState) {
     if quota::is_enabled(&state.database) {
-        let result = quota::refresh_claude(&state.database, &state.quota_runtime).await;
+        // Runs at startup, on a timer and after sleep: never ask for Keychain access here.
+        let result = quota::refresh_claude(
+            &state.database,
+            &state.quota_runtime,
+            keychain::Interaction::Never,
+        )
+        .await;
         notify_quota_changed(app, result);
     }
     if quota::is_grok_enabled(&state.database) {
@@ -822,6 +830,10 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
                     let Some(state) = app.try_state::<AppState>() else {
                         return;
                     };
+                    // The user just asked to sync, so macOS may ask for the saved sign-in now.
+                    if auth::status().approval_required {
+                        let _ = auth::request_access().await;
+                    }
                     match sync::sync_now(&state.database).await {
                         Ok(_) | Err(sync::SyncError::Auth(auth::AuthError::SessionExpired)) => {
                             notify_data_changed(&app);
