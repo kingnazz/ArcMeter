@@ -1,0 +1,37 @@
+name: Keychain lab (temporary)
+on:
+  push:
+    branches: ["vlyntro/friendly-galileo-cmcjzk"]
+permissions:
+  contents: read
+jobs:
+  secrets-present:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report which release credentials are configured (names only)
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          CERT_PW: ${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY != '' }}
+          ISSUER: ${{ secrets.APPLE_API_ISSUER != '' }}
+          KEY: ${{ secrets.APPLE_API_KEY != '' }}
+          P8: ${{ secrets.APPLE_API_PRIVATE_KEY != '' }}
+          UPDATER: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          SUPABASE: ${{ secrets.ARCMETER_SUPABASE_URL != '' }}
+        run: echo "cert=$CERT cert_pw=$CERT_PW identity=$IDENTITY issuer=$ISSUER key=$KEY p8=$P8 updater=$UPDATER supabase=$SUPABASE"
+  lab:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: LAB_OUT="$RUNNER_TEMP" scripts/keychain-lab/lab.sh 2>&1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: prompt-${{ matrix.os }}
+          path: ${{ runner.temp }}/prompt.png
+          if-no-files-found: ignore
