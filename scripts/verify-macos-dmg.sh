@@ -2,13 +2,29 @@
 
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-  echo "usage: $0 <dmg-path> <arm64|x86_64>" >&2
+if [[ $# -lt 2 || $# -gt 4 ]]; then
+  echo "usage: $0 <dmg-path> <arm64|x86_64> [adhoc|developer-id] [team-id]" >&2
   exit 64
 fi
 
 dmg_path="$1"
 expected_arch="$2"
+signing_mode="${3:-adhoc}"
+expected_team="${4:-}"
+
+case "$signing_mode" in
+  adhoc) ;;
+  developer-id)
+    if [[ ! "$expected_team" =~ ^[A-Z0-9]{10}$ ]]; then
+      echo "developer-id verification needs the 10-character Apple team ID" >&2
+      exit 64
+    fi
+    ;;
+  *)
+    echo "unsupported signing mode: $signing_mode" >&2
+    exit 64
+    ;;
+esac
 
 case "$expected_arch" in
   arm64 | x86_64) ;;
@@ -47,8 +63,43 @@ if [[ ! -d "$app_path" || ! -f "$executable_path" ]]; then
 fi
 
 codesign --verify --deep --strict --verbose=4 "$app_path"
-codesign -dvvv "$app_path"
+signature="$(codesign -dvvv "$app_path" 2>&1)"
+echo "$signature"
 file "$executable_path"
+
+if [[ "$signing_mode" == "adhoc" ]]; then
+  if ! grep -q '^Signature=adhoc$' <<<"$signature"; then
+    echo "expected an ad-hoc signature" >&2
+    exit 65
+  fi
+else
+  # A stable Developer ID identity keeps the code requirement (and Keychain "Always Allow") valid across updates.
+  if ! grep -q '^Authority=Developer ID Application: ' <<<"$signature"; then
+    echo "expected a Developer ID Application signature" >&2
+    exit 65
+  fi
+  if ! grep -qx "TeamIdentifier=$expected_team" <<<"$signature"; then
+    echo "team identifier mismatch: expected $expected_team" >&2
+    exit 65
+  fi
+  if ! grep -qE '^CodeDirectory .*flags=0x[0-9a-f]*\(.*runtime.*\)' <<<"$signature"; then
+    echo "expected the hardened runtime (required for notarization)" >&2
+    exit 65
+  fi
+  requirement="$(codesign -d -r- "$app_path" 2>&1)"
+  echo "$requirement"
+  if grep -q 'cdhash' <<<"$requirement"; then
+    echo "designated requirement is pinned to a cdhash; it would change with every build" >&2
+    exit 65
+  fi
+  xcrun stapler validate "$app_path"
+  assessment="$(spctl --assess --type execute --verbose=4 "$app_path" 2>&1)"
+  echo "$assessment"
+  if ! grep -q 'source=Notarized Developer ID' <<<"$assessment"; then
+    echo "Gatekeeper does not accept the app as notarized Developer ID software" >&2
+    exit 65
+  fi
+fi
 
 actual_archs="$(lipo -archs "$executable_path")"
 if [[ "$actual_archs" != "$expected_arch" ]]; then
@@ -57,4 +108,4 @@ if [[ "$actual_archs" != "$expected_arch" ]]; then
 fi
 
 shasum -a 256 "$dmg_path"
-echo "Verified final DMG app: strict ad-hoc signature and $expected_arch architecture"
+echo "Verified final DMG app: strict $signing_mode signature and $expected_arch architecture"
